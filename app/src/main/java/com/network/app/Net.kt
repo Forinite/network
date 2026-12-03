@@ -4,7 +4,11 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.bluetooth.BluetoothManager
+import android.content.ContentValues
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import android.os.Handler
 import android.os.Looper
 import com.google.android.gms.common.api.ApiException
@@ -36,10 +40,15 @@ object Net {
     val received = mutableListOf<JSONObject>()
     val peers = HashMap<String, String>()          // endpointId -> "deviceId|name"
     private val pendingConn = HashMap<String, String>()
-    private val shared = HashMap<String, File>()
+    val gfiles = mutableListOf<JSONObject>()          // group files we hold and can offer to members {fid,g,name,path,by,byName}
+    val qrShares = LinkedHashMap<String, JSONObject>() // files shared with the Network via QR {fid,name,path}
+    val xfers = LinkedHashMap<Long, JSONObject>()      // live + finished transfers for the UI
+    private val offers = HashMap<String, JSONObject>()
+    private val pidFid = HashMap<Long, String>()
+    private val tmpOut = HashMap<String, File>()
+    private val wanted = mutableSetOf<String>()
     private val pendingReq = mutableListOf<Pair<String, String>>()
     private val filePay = HashMap<Long, Payload>()
-    private val fileMeta = HashMap<Long, JSONObject>()
     private var inited = false; private var started = false
 
     private fun store() = File(app.filesDir, "net.json")
@@ -58,6 +67,8 @@ object Net {
             o.optJSONArray("friends")?.objs()?.forEach { friends[it.getString("id")] = it.getString("name") }
             incoming.addAll(o.getJSONArray("incoming").objs())
             received.addAll(o.getJSONArray("received").objs())
+            o.optJSONArray("gfiles")?.objs()?.let { gfiles.addAll(it) }
+            o.optJSONArray("qr")?.objs()?.forEach { qrShares[it.getString("fid")] = it }
         } catch (_: Exception) {}
     }
     private fun save() { try {
@@ -65,7 +76,7 @@ object Net {
             .put("groups", JSONArray(groups.values.toList())).put("joined", JSONArray(joined.toList()))
             .put("posts", JSONArray(posts.values.toList())).put("msgs", JSONArray(msgs.values.toList()))
             .put("history", JSONArray(history.values.toList())).put("incoming", JSONArray(incoming))
-            .put("received", JSONArray(received))
+            .put("received", JSONArray(received)).put("gfiles", JSONArray(gfiles)).put("qr", JSONArray(qrShares.values.toList()))
             .put("friends", JSONArray(friends.map { JSONObject().put("id", it.key).put("name", it.value) })).toString())
     } catch (_: Exception) {} }
     private fun touch() { ver++; save() }
@@ -149,16 +160,34 @@ object Net {
                 send(ep, w("m", m)); if (g.isEmpty()) m.put("sent", true)
             }
         }
+        gfiles.toList().forEach { if (pid in members(it.getString("g"))) offer(ep, it.getString("fid"), "f", it.getString("g"), it.getString("name"), File(it.getString("path")).length()) }
         pendingReq.filter { it.first == pid }.forEach { send(ep, JSONObject().put("k", "fr").put("fid", it.second)); pendingReq.remove(it) }
     }
 
     private val payCb = object : PayloadCallback() {
         override fun onPayloadReceived(ep: String, p: Payload) {
             if (p.type == Payload.Type.BYTES) { try { handle(ep, JSONObject(String(p.asBytes()!!))) } catch (_: Exception) {} }
-            else if (p.type == Payload.Type.FILE) filePay[p.id] = p
+            else if (p.type == Payload.Type.FILE) {
+                filePay[p.id] = p
+                xfers[p.id] = JSONObject().put("name", pidFid[p.id]?.let { offers[it]?.optString("name") } ?: "file")
+                    .put("out", false).put("total", 0L).put("done", 0L).put("state", "active"); ver++
+            }
         }
         override fun onPayloadTransferUpdate(ep: String, u: PayloadTransferUpdate) {
+            val x = xfers[u.payloadId]
+            if (x != null) {
+                if (x.optString("name") == "file") pidFid[u.payloadId]?.let { f -> offers[f]?.let { x.put("name", it.optString("name")) } }
+                x.put("done", u.bytesTransferred).put("total", u.totalBytes)
+                val pct = if (u.totalBytes > 0) (u.bytesTransferred * 100 / u.totalBytes).toInt() else 0
+                val failed = u.status == PayloadTransferUpdate.Status.FAILURE || u.status == PayloadTransferUpdate.Status.CANCELED
+                if (failed) x.put("state", "failed")
+                if (u.status == PayloadTransferUpdate.Status.SUCCESS && x.getBoolean("out")) x.put("state", "done")
+                if (pct != x.optInt("pct", -1) || u.status != PayloadTransferUpdate.Status.IN_PROGRESS) { x.put("pct", pct); ver++ }
+            }
             if (u.status == PayloadTransferUpdate.Status.SUCCESS) filePay.remove(u.payloadId)?.let { finishFile(it) }
+            if (u.status == PayloadTransferUpdate.Status.FAILURE || u.status == PayloadTransferUpdate.Status.CANCELED) {
+                filePay.remove(u.payloadId); pidFid.remove(u.payloadId)?.let { offers.remove(it) }
+            }
         }
     }
 
@@ -181,8 +210,18 @@ object Net {
                 msgs[id] = m; touch()
                 notify(m.optString("fromName") + (if (g.isNotEmpty()) " · " + groups[g]?.optString("name") else ""), m.getString("text"))
             }
-            "f", "hf" -> fileMeta[o.getLong("pid")] = o
-            "fr" -> shared[o.getString("fid")]?.let { sendFile(listOf(from), it, JSONObject().put("k", "f").put("g", "")) }
+            "fo" -> {   // someone offers us a file: accept only what we want, and only once
+                val fid = o.getString("fid"); val g = o.optString("g"); val kind = o.getString("kind")
+                val ok = !offers.containsKey(fid) && when {
+                    kind == "hf" -> true
+                    g.isNotEmpty() -> g in joined && !haveFid(fid)
+                    else -> fid in wanted && !haveFid(fid)
+                }
+                if (ok) { offers[fid] = o; send(from, JSONObject().put("k", "fa").put("fid", fid)) }
+            }
+            "fa" -> sendFileTo(from, o.getString("fid"))
+            "fp" -> pidFid[o.getLong("pid")] = o.getString("fid")
+            "fr" -> { val fid = o.getString("fid"); if (qrShares.containsKey(fid)) fileFor(fid)?.let { offer(from, fid, "f", "", nameOf(fid), it.length()) } }
         }
     }
 
@@ -281,55 +320,128 @@ object Net {
     }
 
     // ---------- files ----------
-    fun copyIn(uri: Uri): File {
+    // Protocol: offer (fo) -> accept (fa) -> pid announcement (fp) -> file payload. Nothing is sent that the receiver did not accept.
+    private fun newFid() = UUID.randomUUID().toString().take(8)
+    fun mime(name: String) = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+    private fun haveFid(fid: String) = received.any { it.optString("fid") == fid } || gfiles.any { it.getString("fid") == fid }
+    private fun fileFor(fid: String): File? {
+        val p = gfiles.firstOrNull { it.getString("fid") == fid }?.getString("path") ?: qrShares[fid]?.getString("path")
+        return (p?.let { File(it) } ?: tmpOut[fid])?.takeIf { it.exists() }
+    }
+    private fun nameOf(fid: String) = fileFor(fid)?.name?.substringAfter('_') ?: "file"
+    fun qrText(fid: String) = "network://$myId/$fid"
+
+    private fun copyIn(uri: Uri, fid: String): File {
         var name = "file"
-        app.contentResolver.query(uri, null, null, null, null)?.use { if (it.moveToFirst()) name = it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) }
-        val dir = File(app.cacheDir, "out").apply { mkdirs() }
-        val f = File(dir, "${UUID.randomUUID().toString().take(6)}_$name")
+        app.contentResolver.query(uri, null, null, null, null)?.use {
+            if (it.moveToFirst()) { val i = it.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (i >= 0) name = it.getString(i) }
+        }
+        val f = File(File(app.filesDir, "out").apply { mkdirs() }, "${fid}_${name.replace('/', '_')}")
         app.contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { i.copyTo(it) } }
         return f
     }
-    private fun dispName(f: File) = f.name.substringAfter('_')
-    private fun sendFile(eps: List<String>, f: File, meta: JSONObject) {
-        if (eps.isEmpty()) return
-        val p = Payload.fromFile(f)
-        meta.put("pid", p.id).put("name", dispName(f)).put("by", myId).put("byName", myName)
-        eps.forEach { send(it, meta) }; cc.sendPayload(eps, p)
+    private fun offer(ep: String, fid: String, kind: String, g: String, name: String, size: Long) =
+        send(ep, JSONObject().put("k", "fo").put("fid", fid).put("kind", kind).put("g", g).put("name", name).put("size", size).put("by", myId).put("byName", myName))
+    private fun offerToMembers(rec: JSONObject): Int {
+        val mem = members(rec.getString("g")).keys; var n = 0
+        peers.forEach { (ep, v) ->
+            if (v.substringBefore('|') in mem) { offer(ep, rec.getString("fid"), "f", rec.getString("g"), rec.getString("name"), File(rec.getString("path")).length()); n++ }
+        }
+        return n
     }
-    fun shareToGroup(gid: String, uri: Uri) {
-        val f = copyIn(uri); val mem = members(gid).keys
-        sendFile(peers.filter { it.value.substringBefore('|') in mem }.keys.toList(), f, JSONObject().put("k", "f").put("g", gid))
-        log("Shared file \"${dispName(f)}\" with \"${groups[gid]?.optString("name")}\""); touch()
+    private fun sendFileTo(ep: String, fid: String) {
+        val f = fileFor(fid) ?: return; val pid = peers[ep]?.substringBefore('|') ?: return
+        val g = gfiles.firstOrNull { it.getString("fid") == fid }
+        if (g != null && pid !in members(g.getString("g"))) return          // group files only go to group members
+        val p = try { Payload.fromFile(f) } catch (_: Exception) { return }
+        send(ep, JSONObject().put("k", "fp").put("fid", fid).put("pid", p.id))
+        xfers[p.id] = JSONObject().put("name", nameOf(fid)).put("out", true).put("total", f.length()).put("done", 0L).put("state", "active")
+        cc.sendPayload(ep, p); ver++
     }
-    /** Returns the text to encode in the QR code. */
-    fun shareWithNetwork(uri: Uri): String {
-        val f = copyIn(uri); val fid = UUID.randomUUID().toString().take(8); shared[fid] = f
-        log("Shared \"${dispName(f)}\" with the Network"); touch(); return "network://$myId/$fid"
+
+    /** Share to a group: offered now to members in range, and to the rest whenever they connect later. */
+    fun shareToGroup(gid: String, uri: Uri, onDone: (String) -> Unit) {
+        val fid = newFid()
+        Thread {
+            try {
+                val f = copyIn(uri, fid)
+                h.post {
+                    val rec = JSONObject().put("fid", fid).put("g", gid).put("name", f.name.substringAfter('_')).put("path", f.absolutePath).put("by", myId).put("byName", myName)
+                    gfiles.add(rec); log("Shared file \"${rec.getString("name")}\" with \"${groups[gid]?.optString("name")}\""); touch()
+                    val n = offerToMembers(rec)
+                    onDone(if (n > 0) "Sending to $n member(s) in range. Others get it when they come in range." else "Saved. No group members in range right now; it will send when they connect.")
+                }
+            } catch (_: Exception) { h.post { onDone("Couldn't read that file") } }
+        }.start()
     }
+    /** Share with Network: returns the QR text to the callback (empty on failure). Stays valid until stopQr(). */
+    fun shareWithNetwork(uri: Uri, onDone: (String) -> Unit) {
+        val fid = newFid()
+        Thread {
+            try {
+                val f = copyIn(uri, fid)
+                h.post {
+                    qrShares[fid] = JSONObject().put("fid", fid).put("name", f.name.substringAfter('_')).put("path", f.absolutePath)
+                    log("Shared \"${f.name.substringAfter('_')}\" with the Network"); touch(); onDone(qrText(fid))
+                }
+            } catch (_: Exception) { h.post { onDone("") } }
+        }.start()
+    }
+    fun stopQr(fid: String) { qrShares.remove(fid)?.let { File(it.getString("path")).delete() }; touch() }
     fun collect(qr: String): String {
         val m = Regex("network://([^/]+)/(.+)").matchEntire(qr) ?: return "Not a Network QR code"
         val (owner, fid) = m.destructured
+        if (haveFid(fid)) return "You already have this file"
+        wanted.add(fid)
         val ep = peerEp(owner)
-        return if (ep != null) { send(ep, JSONObject().put("k", "fr").put("fid", fid)); "Requesting file…" }
-        else { pendingReq.add(owner to fid); "Owner not in range yet. Will fetch when connected" }
+        return if (ep != null) { send(ep, JSONObject().put("k", "fr").put("fid", fid)); "Requested. Keep both phones close until it finishes" }
+        else { pendingReq.add(owner to fid); "Owner not connected yet. Stay close and it will start automatically" }
     }
-    private fun finishFile(p: Payload) {
-        val meta = fileMeta.remove(p.id); val f = p.asFile() ?: return
-        val dir = File(app.getExternalFilesDir(null), "Network").apply { mkdirs() }
-        val dst = File(dir, "${p.id % 10000}_${meta?.optString("name") ?: "file"}")
-        try {
-            val ins = f.asUri()?.let { app.contentResolver.openInputStream(it) } ?: f.asJavaFile()!!.inputStream()
-            ins.use { i -> dst.outputStream().use { i.copyTo(it) } }
-        } catch (_: Exception) { return }
-        if (meta?.getString("k") == "hf") {
-            incoming.add(JSONObject().put("id", UUID.randomUUID().toString()).put("from", meta.optString("byName")).put("entries", JSONArray(dst.readText())))
-            notify("History received", "${meta.optString("byName")} shared their history with you")
-        } else {
-            received.add(JSONObject().put("name", dst.name).put("path", dst.absolutePath).put("from", meta?.optString("byName") ?: "").put("g", meta?.optString("g") ?: ""))
-            log("Received file \"${dst.name.substringAfter('_')}\""); notify("File received", dst.name.substringAfter('_'))
+
+    private fun finishFile(p: Payload, tries: Int = 0) {
+        val fid = pidFid[p.id]; val off = fid?.let { offers[it] }
+        if (off == null) {   // the "fp" announcement can lag behind the file: wait for it
+            if (tries < 20) h.postDelayed({ finishFile(p, tries + 1) }, 500) else { xfers[p.id]?.put("state", "failed"); ver++ }
+            return
         }
-        touch()
+        val f = p.asFile() ?: return
+        val dst = File(File(app.filesDir, "in").apply { mkdirs() }, "${off.getString("fid")}_${off.optString("name", "file")}")
+        Thread {
+            val ok = try {
+                val ins = f.asUri()?.let { app.contentResolver.openInputStream(it) } ?: f.asJavaFile()!!.inputStream()
+                ins.use { i -> dst.outputStream().use { i.copyTo(it) } }; true
+            } catch (_: Exception) { false }
+            h.post { completeFile(p.id, off, dst, ok) }
+        }.start()
     }
+    private fun completeFile(pid: Long, off: JSONObject, dst: File, ok: Boolean) {
+        val fid = off.getString("fid"); offers.remove(fid); pidFid.remove(pid)
+        if (!ok) { xfers[pid]?.put("state", "failed"); ver++; return }
+        val name = off.optString("name"); val g = off.optString("g")
+        if (off.getString("kind") == "hf") {
+            try { incoming.add(JSONObject().put("id", UUID.randomUUID().toString()).put("from", off.optString("byName")).put("entries", JSONArray(dst.readText()))) } catch (_: Exception) {}
+            dst.delete(); notify("History received", "${off.optString("byName")} shared their history with you")
+        } else if (!haveFid(fid)) {
+            received.add(JSONObject().put("fid", fid).put("name", name).put("path", dst.absolutePath).put("from", off.optString("byName")).put("g", g))
+            if (g.isNotEmpty()) {   // keep it so we can pass it on to group members who missed it
+                val rec = JSONObject().put("fid", fid).put("g", g).put("name", name).put("path", dst.absolutePath).put("by", off.optString("by")).put("byName", off.optString("byName"))
+                gfiles.add(rec); offerToMembers(rec)
+            }
+            exportToDownloads(dst, name); log("Received file \"$name\""); notify("File received", name)
+        }
+        xfers[pid]?.put("state", "done"); touch()
+    }
+    private fun exportToDownloads(f: File, name: String) {   // visible copy in Downloads/Network (Android 10+)
+        if (Build.VERSION.SDK_INT < 29) return
+        try {
+            val cv = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name); put(MediaStore.Downloads.RELATIVE_PATH, "Download/Network"); put(MediaStore.Downloads.MIME_TYPE, mime(name))
+            }
+            val u = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)!!
+            app.contentResolver.openOutputStream(u)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+        } catch (_: Exception) {}
+    }
+    fun clearXfers() { xfers.entries.removeAll { it.value.optString("state") != "active" }; ver++ }
 
     // ---------- history ----------
     fun log(text: String) { val id = UUID.randomUUID().toString(); history[id] = JSONObject().put("id", id).put("t", System.currentTimeMillis()).put("text", text); ver++ }
@@ -339,9 +451,9 @@ object Net {
     fun clearHistory() { history.clear(); touch() }
     fun shareHistory(to: String) {
         val ep = peerEp(to) ?: return
-        val f = File(File(app.cacheDir, "out").apply { mkdirs() }, "x_history.json")
-        f.writeText(JSONArray(sortedHistory()).toString())
-        sendFile(listOf(ep), f, JSONObject().put("k", "hf").put("g", "")); log("Shared my history with ${peers[ep]?.substringAfter('|')}"); touch()
+        val fid = newFid(); val f = File(File(app.filesDir, "out").apply { mkdirs() }, "${fid}_history.json")
+        f.writeText(JSONArray(sortedHistory()).toString()); tmpOut[fid] = f
+        offer(ep, fid, "hf", "", "history.json", f.length()); log("Shared my history with ${peers[ep]?.substringAfter('|')}"); touch()
     }
     fun acceptHistory(id: String) {
         val h = incoming.firstOrNull { it.getString("id") == id } ?: return

@@ -52,6 +52,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.core.location.LocationManagerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -358,7 +360,8 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
 
 @Composable fun GroupScreen(gid: String, back: () -> Unit, open: (String) -> Unit) {
     val v = Net.ver; var t by remember { mutableIntStateOf(0) }; var dlg by remember { mutableStateOf(false) }
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.shareToGroup(gid, u) }
+    val ctx = LocalContext.current
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.shareToGroup(gid, u) { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() } }
     val g = Net.groups[gid] ?: return
     val isSub = g.getString("parent").isNotEmpty()
     val mem = Net.members(gid)
@@ -369,8 +372,9 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
             0 -> { ChatList(Net.groupThread(gid), Modifier.weight(1f), true); InputBar("Message the group") { Net.sendGroupMsg(gid, it) } }
             1 -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
                 item { FilledTonalButton({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth()) { Icon(Icons.Filled.AttachFile, null); Spacer(Modifier.width(8.dp)); Text("Share a file with this group") } }
-                val files = Net.received.filter { it.optString("g") == gid }
-                if (files.isEmpty()) item { Empty(Icons.Filled.FolderOpen, "No files yet", "Files shared in this group show up here.") }
+                item { Transfers() }
+                val files = Net.gfiles.filter { it.getString("g") == gid }
+                if (files.isEmpty()) item { Empty(Icons.Filled.FolderOpen, "No files yet", "Files shared in this group show up here. Members who are away get them when they come in range.") }
                 items(files) { FileRow(it) }
             }
             else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
@@ -396,17 +400,49 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     if (dlg) Ask("Subgroup name", { Net.createGroup(it, gid) }, { dlg = false })
 }
 
+fun sizeText(b: Long) = when { b < 1024 -> "$b B"; b < 1_048_576 -> "${b / 1024} KB"; else -> "%.1f MB".format(b / 1_048_576.0) }
+fun openFile(ctx: Context, path: String) {
+    try {
+        val f = File(path); val u = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
+        ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(u, Net.mime(f.name.substringAfter('_')))
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (_: Exception) { Toast.makeText(ctx, "No app can open this file", Toast.LENGTH_SHORT).show() }
+}
+
 @Composable fun FileRow(f: JSONObject) {
+    val ctx = LocalContext.current
+    val who = if (f.optString("by") == Net.myId) "Shared by you" else f.optString("from").ifEmpty { f.optString("byName") }.let { if (it.isEmpty()) "" else "From $it" }
     Panel(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.InsertDriveFile, null, tint = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(12.dp))
-            Column {
-                Text(f.getString("name").substringAfter('_'), fontWeight = FontWeight.SemiBold, maxLines = 1)
-                Text(if (f.getString("from").isNotEmpty()) "From ${f.getString("from")}" else "Saved on this phone", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(f.getString("path"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column(Modifier.weight(1f)) {
+                Text(f.getString("name"), fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(listOf(who, sizeText(File(f.getString("path")).length())).filter { it.isNotEmpty() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            IconButton({ openFile(ctx, f.getString("path")) }) { Icon(Icons.AutoMirrored.Filled.OpenInNew, "Open") }
+        }
+    }
+}
+
+@Composable fun Transfers() {
+    val v = Net.ver; val list = Net.xfers.values.toList().asReversed().take(8)
+    if (list.isEmpty()) return
+    Section("Transfers")
+    list.forEach { x ->
+        val state = x.optString("state"); val out = x.getBoolean("out"); val pct = x.optInt("pct", 0)
+        Panel(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+            Column(Modifier.padding(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(if (out) Icons.Filled.Upload else Icons.Filled.Download, null, tint = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(10.dp))
+                    Text(x.optString("name"), Modifier.weight(1f), maxLines = 1, fontWeight = FontWeight.SemiBold)
+                    Text(when (state) { "done" -> "Done"; "failed" -> "Failed"; else -> "$pct%" }, style = MaterialTheme.typography.labelMedium,
+                        color = if (state == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (state == "active") LinearProgressIndicator(progress = { pct / 100f }, Modifier.fillMaxWidth().padding(top = 8.dp))
             }
         }
     }
+    TextButton({ Net.clearXfers() }) { Text("Clear finished") }
 }
 
 // ---------------------------------------------------------------- posts
@@ -541,7 +577,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
 @Composable fun MeTab() {
     val v = Net.ver; val ctx = LocalContext.current; val cs = MaterialTheme.colorScheme
     var qrImg by remember { mutableStateOf<ImageBitmap?>(null) }; var rn by remember { mutableStateOf(false) }; var del by remember { mutableStateOf(false) }
-    val share = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) qrImg = qr(Net.shareWithNetwork(u)) }
+    val share = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.shareWithNetwork(u) { s -> if (s.isEmpty()) Toast.makeText(ctx, "Couldn't read that file", Toast.LENGTH_SHORT).show() else qrImg = qr(s) } }
     val scan = rememberLauncherForActivityResult(ScanContract()) { r -> r.contents?.let { Toast.makeText(ctx, Net.collect(it), Toast.LENGTH_LONG).show() } }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { u ->
         u?.let { ctx.contentResolver.openOutputStream(it)?.use { o -> o.write(Net.historyJson().toByteArray()) } } }
@@ -564,6 +600,17 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
                 Button({ share.launch(arrayOf("*/*")) }, Modifier.weight(1f)) { Icon(Icons.Filled.QrCode2, null); Spacer(Modifier.width(6.dp)); Text("Share") }
                 OutlinedButton({ scan.launch(ScanOptions().setOrientationLocked(false).setBeepEnabled(false).setPrompt("Scan a Network QR code")) }, Modifier.weight(1f)) {
                     Icon(Icons.Filled.QrCodeScanner, null); Spacer(Modifier.width(6.dp)); Text("Scan QR")
+                }
+            }
+            Transfers()
+            if (Net.qrShares.isNotEmpty()) Section("Shared with Network")
+            Net.qrShares.values.toList().forEach { q ->
+                Panel(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                    Row(Modifier.padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(q.getString("name"), Modifier.weight(1f), maxLines = 1, fontWeight = FontWeight.SemiBold)
+                        IconButton({ qrImg = qr(Net.qrText(q.getString("fid"))) }) { Icon(Icons.Filled.QrCode2, "Show QR") }
+                        IconButton({ Net.stopQr(q.getString("fid")) }) { Icon(Icons.Filled.Close, "Stop sharing") }
+                    }
                 }
             }
             Section("History")

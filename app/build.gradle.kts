@@ -10,9 +10,17 @@ android {
         applicationId = "com.network.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+        versionCode = run
+        versionName = "1.$run"
     }
+    signingConfigs {
+        create("main") {
+            storeFile = file("network.jks"); storePassword = "network123"
+            keyAlias = "network"; keyPassword = "network123"
+        }
+    }
+    buildTypes { release { signingConfig = signingConfigs.getByName("main"); isMinifyEnabled = false } }
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }

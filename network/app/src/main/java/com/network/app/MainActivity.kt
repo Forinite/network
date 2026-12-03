@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.painterResource
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import com.journeyapps.barcodescanner.ScanContract
@@ -143,6 +144,7 @@ fun qr(s: String): ImageBitmap {
 @Composable fun NameScreen(ok: (String) -> Unit) {
     var t by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
+        Image(painterResource(R.drawable.ic_logo), null, Modifier.size(96.dp).padding(bottom = 12.dp))
         Text("Welcome to Network", style = MaterialTheme.typography.headlineMedium)
         Text("Pick a display name that nearby people will see.")
         OutlinedTextField(t, { t = it }, Modifier.fillMaxWidth().padding(vertical = 12.dp), singleLine = true)
@@ -194,7 +196,10 @@ fun qr(s: String): ImageBitmap {
 @Composable fun GroupsTab(open: (String) -> Unit) {
     val v = Net.ver; var dlg by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().padding(12.dp)) {
-        Text("Network", style = MaterialTheme.typography.headlineMedium)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Image(painterResource(R.drawable.ic_logo), null, Modifier.size(40.dp)); Spacer(Modifier.width(10.dp))
+            Text("Network", style = MaterialTheme.typography.headlineMedium)
+        }
         Text("${Net.seen.size} seen · ${Net.peers.size} connected · ${Net.status}", style = MaterialTheme.typography.bodySmall)
         Button({ dlg = true }, Modifier.padding(vertical = 8.dp)) { Text("Create group") }
         val tops = Net.groups.values.filter { it.getString("parent").isEmpty() }

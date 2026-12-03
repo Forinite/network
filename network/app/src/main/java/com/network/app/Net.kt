@@ -3,7 +3,11 @@ package com.network.app
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.bluetooth.BluetoothManager
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import com.google.android.gms.common.api.ApiException
 import android.provider.OpenableColumns
 import androidx.compose.runtime.*
 import androidx.core.app.NotificationCompat
@@ -69,33 +73,62 @@ object Net {
     /** Change display name; the unique id stays the same so friends still recognise you. */
     fun rename(n: String) {
         myName = n; touch()
-        if (started) { cc.stopAdvertising(); cc.startAdvertising("$myId|$myName", SID, connLife, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()) }
+        if (started) { cc.stopAdvertising(); startAdv() }
     }
     fun addFriend(id: String, name: String) { friends[id] = name; log("Added friend $name"); touch() }
     fun removeFriend(id: String) { friends.remove(id); touch() }
 
     // ---------- networking ----------
+    var status by mutableStateOf("Not started")
+    val seen = HashMap<String, String>()
+    private var advOk = false
+    private val h = Handler(Looper.getMainLooper())
+    fun btOn() = app.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+    private fun already(e: Exception, code: Int) = (e as? ApiException)?.statusCode == code
+
     fun start() {
         if (started || myName.isBlank()) return; started = true
-        val me = "$myId|$myName"
-        cc.startAdvertising(me, SID, connLife, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
+        startAdv(); startDisc(); h.postDelayed(tick, 30000)
+    }
+    fun restart() {
+        if (!started) return
+        try { cc.stopAdvertising(); cc.stopDiscovery() } catch (_: Exception) {}
+        advOk = false; startAdv(); startDisc()
+    }
+    // Watchdog: retries advertising if it failed and refreshes discovery so people are re-found after disconnects.
+    private val tick = object : Runnable { override fun run() {
+        if (btOn()) { if (!advOk) startAdv(); try { cc.stopDiscovery() } catch (_: Exception) {}; startDisc() }
+        h.postDelayed(this, 30000)
+    } }
+    private fun startAdv() {
+        cc.startAdvertising("$myId|$myName", SID, connLife, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
+            .addOnSuccessListener { advOk = true; status = "Searching for people nearby"; ver++ }
+            .addOnFailureListener { if (already(it, ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING)) advOk = true else { advOk = false; status = "Can't be found: ${it.message}"; ver++ } }
+    }
+    private fun startDisc() {
         cc.startDiscovery(SID, discCb, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
+            .addOnFailureListener { if (!already(it, ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING)) { status = "Can't search: ${it.message}"; ver++ } }
     }
     private val discCb = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, i: DiscoveredEndpointInfo) {
-            val rid = i.endpointName.substringBefore('|')
-            if (myId < rid && peerEp(rid) == null) cc.requestConnection("$myId|$myName", id, connLife)
+            val rid = i.endpointName.substringBefore('|'); seen[id] = i.endpointName; ver++
+            if (rid == myId) return
+            // lower id connects at once; the other side waits and only connects if that did not happen
+            h.postDelayed({ if (seen.containsKey(id) && peerEp(rid) == null && !pendingConn.containsKey(id)) request(id) }, if (myId < rid) 0L else 8000L)
         }
-        override fun onEndpointLost(id: String) {}
+        override fun onEndpointLost(id: String) { seen.remove(id); ver++ }
+    }
+    private fun request(id: String) {
+        cc.requestConnection("$myId|$myName", id, connLife).addOnFailureListener { status = "Connect failed: ${it.message}"; ver++ }
     }
     private val connLife = object : ConnectionLifecycleCallback() {
-        override fun onConnectionInitiated(id: String, i: ConnectionInfo) {
-            pendingConn[id] = i.endpointName; cc.acceptConnection(id, payCb)
-        }
+        override fun onConnectionInitiated(id: String, i: ConnectionInfo) { pendingConn[id] = i.endpointName; cc.acceptConnection(id, payCb) }
         override fun onConnectionResult(id: String, r: ConnectionResolution) {
-            if (r.status.isSuccess) { peers[id] = pendingConn[id] ?: "?|?"; onConnected(id); touch() }
+            val nm = pendingConn.remove(id)
+            if (r.status.isSuccess) { peers[id] = nm ?: "?|?"; status = "Connected to ${peers.size} device(s)"; onConnected(id); touch() }
+            else { status = "Connection failed (${r.status.statusCode})"; ver++ }
         }
-        override fun onDisconnected(id: String) { peers.remove(id); touch() }
+        override fun onDisconnected(id: String) { peers.remove(id); pendingConn.remove(id); touch() }
     }
     fun peerEp(deviceId: String) = peers.entries.firstOrNull { it.value.startsWith("$deviceId|") }?.key
     fun near(deviceId: String) = deviceId == myId || peerEp(deviceId) != null
@@ -136,6 +169,10 @@ object Net {
             "c" -> {
                 val p = posts[o.getString("pid")] ?: return
                 if (addComment(p, o.getJSONObject("d"))) { bcast(o, from); touch() }
+            }
+            "l" -> {
+                val p = posts[o.getString("pid")] ?: return
+                if (mergeLike(p, o.getString("u"), o.getJSONObject("d"))) { bcast(o, from); touch() }
             }
             "m" -> {
                 val m = o.getJSONObject("d"); val id = m.getString("id"); val g = m.optString("g")
@@ -206,6 +243,7 @@ object Net {
         val id = d.getString("id"); val ex = posts[id]
         if (ex == null) { posts[id] = d; touch(); return true }
         var ch = false; d.getJSONArray("comments").objs().forEach { if (addComment(ex, it)) ch = true }
+        d.optJSONObject("likes")?.let { dl -> dl.keys().forEach { u -> if (mergeLike(ex, u, dl.getJSONObject(u))) ch = true } }
         if (ch) touch(); return ch
     }
     private fun addComment(p: JSONObject, c: JSONObject): Boolean {
@@ -213,9 +251,27 @@ object Net {
         if (a.objs().any { it.getString("id") == c.getString("id") }) return false
         a.put(c); return true
     }
+    private fun likes(p: JSONObject): JSONObject = p.optJSONObject("likes") ?: JSONObject().also { p.put("likes", it) }
+    private fun mergeLike(p: JSONObject, u: String, e: JSONObject): Boolean {
+        val ex = likes(p).optJSONObject(u)
+        if (ex == null || e.getLong("t") > ex.getLong("t")) { likes(p).put(u, e); return true }
+        return false
+    }
+    private fun likeNames(p: JSONObject) = likes(p).keys().asSequence().map { likes(p).getJSONObject(it) }.filter { it.optBoolean("on") }.map { it.optString("n") }.toList()
+    fun likeCount(p: JSONObject) = likeNames(p).size
+    fun likers(p: JSONObject) = likeNames(p).joinToString(", ")
+    fun liked(p: JSONObject) = likes(p).optJSONObject(myId)?.optBoolean("on") == true
+    fun toggleLike(pid: String) {
+        val p = posts[pid] ?: return
+        val on = !liked(p)
+        val e = JSONObject().put("n", myName).put("on", on).put("t", System.currentTimeMillis())
+        likes(p).put(myId, e)
+        bcast(JSONObject().put("k", "l").put("pid", pid).put("u", myId).put("d", e))
+        log(if (on) "Liked a post" else "Removed a like"); touch()
+    }
     fun post(text: String) {
         val p = JSONObject().put("id", UUID.randomUUID().toString()).put("by", myId).put("byName", myName)
-            .put("text", text).put("t", System.currentTimeMillis()).put("comments", JSONArray())
+            .put("text", text).put("t", System.currentTimeMillis()).put("comments", JSONArray()).put("likes", JSONObject())
         posts[p.getString("id")] = p; log("Published a post"); bcast(w("p", p)); touch()
     }
     fun comment(pid: String, text: String) {

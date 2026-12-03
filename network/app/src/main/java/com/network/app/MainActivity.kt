@@ -1,7 +1,17 @@
 package com.network.app
 
 import android.Manifest
-import android.content.Intent
+import android.bluetooth.BluetoothAdapter
+import android.content.*
+import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.net.Uri
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
@@ -43,9 +53,15 @@ class MainActivity : ComponentActivity() {
 fun needed(): Array<String> {
     val l = mutableListOf<String>()
     if (Build.VERSION.SDK_INT >= 31) l += listOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
-    else l += Manifest.permission.ACCESS_FINE_LOCATION
+    if (Build.VERSION.SDK_INT <= 32) l += Manifest.permission.ACCESS_FINE_LOCATION
     if (Build.VERSION.SDK_INT >= 33) l += listOf(Manifest.permission.NEARBY_WIFI_DEVICES, Manifest.permission.POST_NOTIFICATIONS)
     return l.toTypedArray()
+}
+fun missing(c: Context) = needed().filter { ContextCompat.checkSelfPermission(c, it) != PackageManager.PERMISSION_GRANTED }
+fun locOn(c: Context) = Build.VERSION.SDK_INT >= 33 || LocationManagerCompat.isLocationEnabled(c.getSystemService(LocationManager::class.java))
+fun startNet(c: Context) {
+    try { c.startForegroundService(Intent(c, NetService::class.java)) } catch (_: Exception) {}
+    try { Net.start() } catch (_: Exception) {}
 }
 fun fmt(t: Long): String = SimpleDateFormat("d MMM HH:mm", Locale.getDefault()).format(Date(t))
 fun qr(s: String): ImageBitmap {
@@ -59,7 +75,7 @@ fun qr(s: String): ImageBitmap {
     val ctx = LocalContext.current
     var name by remember { mutableStateOf(Net.myName) }
     val perms = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        try { ctx.startForegroundService(Intent(ctx, NetService::class.java)) } catch (_: Exception) {}
+        startNet(ctx)
     }
     LaunchedEffect(name) { if (name.isNotBlank()) perms.launch(needed()) }
     var tab by remember { mutableIntStateOf(0) }
@@ -73,7 +89,9 @@ fun qr(s: String): ImageBitmap {
             listOf("Groups", "Posts", "Friends", "Inbox", "Me").forEachIndexed { i, t -> NavigationBarItem(selected = tab == i, onClick = { tab = i }, icon = {}, label = { Text(t) }) }
         }
     }) { pad ->
-        Box(Modifier.padding(pad).statusBarsPadding()) {
+        Column(Modifier.padding(pad).statusBarsPadding()) {
+        Banners()
+        Box(Modifier.weight(1f)) {
             when {
                 d != null -> DmScreen(d)
                 g != null -> GroupScreen(g) { group = it }
@@ -84,6 +102,41 @@ fun qr(s: String): ImageBitmap {
                 else -> MeTab()
             }
         }
+        }
+    }
+}
+
+@Composable fun Banner(text: String, action: String, onClick: () -> Unit, action2: String? = null, onClick2: () -> Unit = {}) {
+    Card(Modifier.fillMaxWidth().padding(8.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+        Column(Modifier.padding(12.dp)) {
+            Text(text)
+            Row { Button(onClick) { Text(action) }; if (action2 != null) TextButton(onClick2) { Text(action2) } }
+        }
+    }
+}
+
+@Composable fun Banners() {
+    val ctx = LocalContext.current
+    var bt by remember { mutableStateOf(Net.btOn()) }
+    var loc by remember { mutableStateOf(locOn(ctx)) }
+    var miss by remember { mutableStateOf(missing(ctx)) }
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) { bt = Net.btOn(); loc = locOn(ctx); miss = missing(ctx); if (miss.isEmpty()) startNet(ctx) } }
+        owner.lifecycle.addObserver(o); onDispose { owner.lifecycle.removeObserver(o) }
+    }
+    DisposableEffect(Unit) {
+        val r = object : BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) { bt = Net.btOn() } }
+        ContextCompat.registerReceiver(ctx, r, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
+        onDispose { ctx.unregisterReceiver(r) }
+    }
+    val enable = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { bt = Net.btOn() }
+    val req = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { miss = missing(ctx); startNet(ctx) }
+    Column {
+        if (miss.isNotEmpty()) Banner("Network needs Bluetooth, nearby-devices and notification permissions to find people.", "Grant", { req.launch(needed()) },
+            "App settings") { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.packageName))) }
+        if (!bt) Banner("Bluetooth is off. Network needs it to find people nearby.", "Turn on", { enable.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) })
+        if (!loc) Banner("Location is off. Your Android version needs it to find nearby devices.", "Open settings", { ctx.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) })
     }
 }
 
@@ -142,7 +195,7 @@ fun qr(s: String): ImageBitmap {
     val v = Net.ver; var dlg by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         Text("Network", style = MaterialTheme.typography.headlineMedium)
-        Text("${Net.peers.size} device(s) connected nearby", style = MaterialTheme.typography.bodySmall)
+        Text("${Net.seen.size} seen · ${Net.peers.size} connected · ${Net.status}", style = MaterialTheme.typography.bodySmall)
         Button({ dlg = true }, Modifier.padding(vertical = 8.dp)) { Text("Create group") }
         val tops = Net.groups.values.filter { it.getString("parent").isEmpty() }
         LazyColumn {
@@ -200,6 +253,10 @@ fun qr(s: String): ImageBitmap {
                         Text("${p.getString("byName")} · ${fmt(p.getLong("t"))} · ${if (near) "● nearby" else "○ not nearby"}", style = MaterialTheme.typography.labelMedium)
                         Text(p.getString("text"), Modifier.padding(vertical = 6.dp))
                         p.getJSONArray("comments").objs().forEach { Text("💬 ${it.getString("name")}: ${it.getString("text")}", style = MaterialTheme.typography.bodySmall) }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton({ Net.toggleLike(p.getString("id")) }) { Text((if (Net.liked(p)) "♥ " else "♡ ") + Net.likeCount(p)) }
+                            if (Net.likeCount(p) > 0) Text(Net.likers(p), style = MaterialTheme.typography.bodySmall)
+                        }
                         if (by != Net.myId) Row {
                             if (near) TextButton({ cf = p.getString("id") }) { Text("Comment") }
                             TextButton({ dm(by) }) { Text(if (near) "Message" else "Schedule message") }

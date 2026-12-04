@@ -1,6 +1,10 @@
 package com.network.app
 
+import android.Manifest
 import android.app.*
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
+import android.os.Environment
 import android.content.Context
 import android.content.Intent
 import android.bluetooth.BluetoothManager
@@ -422,24 +426,62 @@ object Net {
             try { incoming.add(JSONObject().put("id", UUID.randomUUID().toString()).put("from", off.optString("byName")).put("entries", JSONArray(dst.readText()))) } catch (_: Exception) {}
             dst.delete(); notify("History received", "${off.optString("byName")} shared their history with you")
         } else if (!haveFid(fid)) {
-            received.add(JSONObject().put("fid", fid).put("name", name).put("path", dst.absolutePath).put("from", off.optString("byName")).put("g", g))
+            val pub = publicCopy(dst, name, g)
+            received.add(JSONObject().put("fid", fid).put("name", name).put("path", dst.absolutePath).put("from", off.optString("byName")).put("g", g).put("pub", pub))
             if (g.isNotEmpty()) {   // keep it so we can pass it on to group members who missed it
                 val rec = JSONObject().put("fid", fid).put("g", g).put("name", name).put("path", dst.absolutePath).put("by", off.optString("by")).put("byName", off.optString("byName"))
                 gfiles.add(rec); offerToMembers(rec)
             }
-            exportToDownloads(dst, name); log("Received file \"$name\""); notify("File received", name)
+            log("Received file \"$name\""); notify("File received", if (pub.isNotEmpty()) "$name · saved in ${pub.substringBeforeLast('/')}" else name)
         }
         xfers[pid]?.put("state", "done"); touch()
     }
-    private fun exportToDownloads(f: File, name: String) {   // visible copy in Downloads/Network (Android 10+)
-        if (Build.VERSION.SDK_INT < 29) return
+    // ---- where received files live: /Networkapp/<Group>/<Subgroup>/ (needs All-files access), else Download/Networkapp/... ----
+    private fun safe(n: String) = n.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().trim('.').ifEmpty { "Group" }
+    fun groupPath(gid: String): String {
+        val g = groups[gid] ?: return "Group"
+        val par = g.optString("parent"); val pg = if (par.isNotEmpty()) groups[par] else null
+        return (if (pg != null) safe(pg.getString("name")) + "/" else "") + safe(g.getString("name"))
+    }
+    fun rootAccess(): Boolean = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else Build.VERSION.SDK_INT <= 28 && app.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    /** Copies a received file into a folder people can browse. Returns the display path, or "" if it couldn't. */
+    private fun publicCopy(src: File, name: String, g: String): String {
+        val sub = if (g.isEmpty()) "Shared" else groupPath(g)
+        val fname = safe(name)
         try {
-            val cv = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, name); put(MediaStore.Downloads.RELATIVE_PATH, "Download/Network"); put(MediaStore.Downloads.MIME_TYPE, mime(name))
+            if (rootAccess()) {
+                val dir = File(Environment.getExternalStorageDirectory(), "Networkapp/$sub").apply { mkdirs() }
+                var dst = File(dir, fname); var n = 1
+                val stem = fname.substringBeforeLast('.', fname); val ext = if (fname.contains('.')) "." + fname.substringAfterLast('.') else ""
+                while (dst.exists()) { dst = File(dir, "$stem ($n)$ext"); n++ }
+                src.inputStream().use { i -> dst.outputStream().use { i.copyTo(it) } }
+                MediaScannerConnection.scanFile(app, arrayOf(dst.absolutePath), null, null)
+                return "/Networkapp/$sub/${dst.name}"
             }
-            val u = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)!!
-            app.contentResolver.openOutputStream(u)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+            if (Build.VERSION.SDK_INT >= 29) {
+                val cv = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fname); put(MediaStore.Downloads.RELATIVE_PATH, "Download/Networkapp/$sub"); put(MediaStore.Downloads.MIME_TYPE, mime(fname))
+                }
+                val u = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)!!
+                app.contentResolver.openOutputStream(u)!!.use { o -> src.inputStream().use { it.copyTo(o) } }
+                return "/Download/Networkapp/$sub/$fname"
+            }
         } catch (_: Exception) {}
+        return ""
+    }
+    /** After All-files access is granted, move earlier copies out of Downloads into /Networkapp. */
+    fun exportPending() {
+        if (!rootAccess()) return
+        var ch = false
+        received.forEach { r ->
+            val pub = r.optString("pub")
+            if ((pub.startsWith("/Download/") || pub.isEmpty()) && File(r.optString("path")).exists()) {
+                val np = publicCopy(File(r.getString("path")), r.getString("name"), r.optString("g"))
+                if (np.isNotEmpty()) { r.put("pub", np); ch = true }
+            }
+        }
+        if (ch) touch()
     }
     fun clearXfers() { xfers.entries.removeAll { it.value.optString("state") != "active" }; ver++ }
 

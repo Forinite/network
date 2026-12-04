@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
@@ -93,6 +94,7 @@ private val DarkC = darkColorScheme(
 fun needed(): Array<String> {
     val l = mutableListOf<String>()
     if (Build.VERSION.SDK_INT >= 31) l += listOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+    if (Build.VERSION.SDK_INT <= 28) l += Manifest.permission.WRITE_EXTERNAL_STORAGE
     l += Manifest.permission.ACCESS_COARSE_LOCATION
     l += Manifest.permission.ACCESS_FINE_LOCATION
     if (Build.VERSION.SDK_INT >= 33) l += listOf(Manifest.permission.NEARBY_WIFI_DEVICES, Manifest.permission.POST_NOTIFICATIONS)
@@ -106,6 +108,9 @@ fun startNet(c: Context) {
     try { c.startForegroundService(Intent(c, NetService::class.java)) } catch (_: Exception) {}
     try { Net.start() } catch (_: Exception) {}
 }
+fun rootOk() = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+/** Read inside a composable so it re-draws whenever Net changes (rows skipped by Compose would otherwise show stale data). */
+@Composable inline fun rv(): Int = Net.ver
 fun fmt(t: Long): String = SimpleDateFormat("d MMM HH:mm", Locale.getDefault()).format(Date(t))
 fun ago(t: Long): String {
     val d = System.currentTimeMillis() - t
@@ -164,7 +169,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
 }
 
 @Composable fun NearbyChip() {
-    val n = Net.peers.size
+    rv(); val n = Net.peers.size
     Surface(shape = CircleShape, color = if (n > 0) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(8.dp).clip(CircleShape).background(if (n > 0) Online else Away)); Spacer(Modifier.width(6.dp))
@@ -201,7 +206,9 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     }
     val cs = MaterialTheme.colorScheme
     LazyColumn(modifier.fillMaxWidth(), state = st, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        val _lv = Net.ver
         items(list, key = { it.getString("id") }) { m ->
+            rv()
             val mine = m.getString("from") == Net.myId
             Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
                 Surface(shape = RoundedCornerShape(18.dp, 18.dp, if (mine) 4.dp else 18.dp, if (mine) 18.dp else 4.dp),
@@ -237,6 +244,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
                 "Inbox" to Icons.Filled.Mail, "Me" to Icons.Filled.Person)
             items.forEachIndexed { i, (t, ic) ->
                 NavigationBarItem(selected = tab == i, onClick = { tab = i }, label = { Text(t) }, icon = {
+                    rv()
                     if (i == 3 && Net.incoming.isNotEmpty()) BadgedBox(badge = { Badge { Text("${Net.incoming.size}") } }) { Icon(ic, t) } else Icon(ic, t)
                 })
             }
@@ -278,9 +286,11 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     var loc by remember { mutableStateOf(locOn(ctx)) }
     var wifi by remember { mutableStateOf(wifiOn(ctx)) }
     var miss by remember { mutableStateOf(missing(ctx)) }
+    var files by remember { mutableStateOf(rootOk()) }
+    var later by remember { mutableStateOf(false) }
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
-        val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) { bt = Net.btOn(); loc = locOn(ctx); wifi = wifiOn(ctx); miss = missing(ctx); if (miss.isEmpty()) startNet(ctx) } }
+        val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) { bt = Net.btOn(); loc = locOn(ctx); wifi = wifiOn(ctx); files = rootOk(); if (files) Net.exportPending(); miss = missing(ctx); if (miss.isEmpty()) startNet(ctx) } }
         owner.lifecycle.addObserver(o); onDispose { owner.lifecycle.removeObserver(o) }
     }
     DisposableEffect(Unit) {
@@ -293,6 +303,8 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     Column {
         if (miss.isNotEmpty()) Banner("Network needs Bluetooth, nearby-devices, location and notification permissions to find people.", "Grant", { req.launch(needed()) },
             "App settings") { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.packageName))) }
+        if (!files && !later) Banner("Allow “All files access” so received files are saved to /Networkapp on your phone. Without it they go to Download/Networkapp.", "Allow",
+            { ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + ctx.packageName))) }, "Later") { later = true }
         if (!bt) Banner("Bluetooth is off. Network needs it to find people nearby.", "Turn on", { enable.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) })
         if (!wifi) Banner("Wi-Fi is off. Nearby connections need Wi-Fi switched on (no internet needed).", "Open Wi-Fi settings", { ctx.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) })
         if (!loc) Banner("Location is off. Android needs it on to find nearby devices.", "Open settings", { ctx.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) })
@@ -316,7 +328,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
 
 // ---------------------------------------------------------------- groups
 @Composable fun GroupRow(g: JSONObject, sub: Boolean, open: (String) -> Unit) {
-    val id = g.getString("id"); val j = id in Net.joined
+    rv(); val id = g.getString("id"); val j = id in Net.joined
     val mem = g.getJSONObject("members"); val by = mem.optString(g.getString("by"), "?")
     Panel(Modifier.fillMaxWidth().padding(start = if (sub) 28.dp else 0.dp).padding(vertical = 4.dp)) {
         Row(Modifier.fillMaxWidth().clickable(enabled = j) { open(id) }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -346,6 +358,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
             if (Net.groups.isEmpty()) Empty(Icons.Filled.Groups, "No groups yet", "Create the first one, or wait for people nearby. Groups appear here automatically.")
             val tops = Net.groups.values.filter { it.getString("parent").isEmpty() }
             LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp)) {
+        val _lv = Net.ver
                 tops.forEach { g ->
                     item(g.getString("id")) { GroupRow(g, false, open) }
                     Net.groups.values.filter { it.getString("parent") == g.getString("id") }.forEach { s -> item(s.getString("id")) { GroupRow(s, true, open) } }
@@ -371,6 +384,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
         when (t) {
             0 -> { ChatList(Net.groupThread(gid), Modifier.weight(1f), true); InputBar("Message the group") { Net.sendGroupMsg(gid, it) } }
             1 -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
+        val _lv = Net.ver
                 item { FilledTonalButton({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth()) { Icon(Icons.Filled.AttachFile, null); Spacer(Modifier.width(8.dp)); Text("Share a file with this group") } }
                 item { Transfers() }
                 val files = Net.gfiles.filter { it.getString("g") == gid }
@@ -378,7 +392,9 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
                 items(files) { FileRow(it) }
             }
             else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
+        val _lv = Net.ver
                 items(mem.entries.toList()) { (id, n) ->
+                    rv()
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                         Avatar(n, 42.dp, Net.near(id)); Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
@@ -410,7 +426,7 @@ fun openFile(ctx: Context, path: String) {
 }
 
 @Composable fun FileRow(f: JSONObject) {
-    val ctx = LocalContext.current
+    rv(); val ctx = LocalContext.current
     val who = if (f.optString("by") == Net.myId) "Shared by you" else f.optString("from").ifEmpty { f.optString("byName") }.let { if (it.isEmpty()) "" else "From $it" }
     Panel(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Row(Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -418,6 +434,7 @@ fun openFile(ctx: Context, path: String) {
             Column(Modifier.weight(1f)) {
                 Text(f.getString("name"), fontWeight = FontWeight.SemiBold, maxLines = 1)
                 Text(listOf(who, sizeText(File(f.getString("path")).length())).filter { it.isNotEmpty() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (f.optString("pub").isNotEmpty()) Text("Saved in ${f.getString("pub").substringBeforeLast('/')}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
             }
             IconButton({ openFile(ctx, f.getString("path")) }) { Icon(Icons.AutoMirrored.Filled.OpenInNew, "Open") }
         }
@@ -452,6 +469,7 @@ fun openFile(ctx: Context, path: String) {
     Column(Modifier.fillMaxSize()) {
         Header("Posts", "Public updates from people around you")
         LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
+        val _lv = Net.ver
             item {
                 Panel(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp)) {
@@ -462,6 +480,7 @@ fun openFile(ctx: Context, path: String) {
             }
             if (Net.posts.isEmpty()) item { Empty(Icons.AutoMirrored.Filled.Article, "No posts yet", "Posts from people you meet will collect here, even after they leave.") }
             items(Net.posts.values.sortedByDescending { it.getLong("t") }, key = { it.getString("id") }) { p ->
+                rv()
                 val by = p.getString("by"); val near = Net.near(by); val liked = Net.liked(p); val lc = Net.likeCount(p)
                 Panel(Modifier.fillMaxWidth().padding(top = 10.dp)) {
                     Column(Modifier.padding(14.dp)) {
@@ -498,6 +517,7 @@ fun openFile(ctx: Context, path: String) {
 
 // ---------------------------------------------------------------- friends & inbox
 @Composable fun PersonRow(id: String, name: String, sub: String, onClick: (() -> Unit)?, trailing: @Composable RowScope.() -> Unit = {}) {
+    rv()
     Row(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable { onClick() } else Modifier).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Avatar(name, 46.dp, Net.near(id)); Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -514,6 +534,7 @@ fun openFile(ctx: Context, path: String) {
     Column(Modifier.fillMaxSize()) {
         Header("Friends", "${Net.friends.keys.count { Net.near(it) }} in range") { NearbyChip(); Spacer(Modifier.width(8.dp)) }
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp)) {
+        val _lv = Net.ver
             if (Net.friends.isEmpty()) item { Empty(Icons.Filled.People, "No friends yet", "Add people from the list below, a group or a post. You'll get a notification when they're in range.") }
             items(Net.friends.entries.toList()) { (id, n) ->
                 PersonRow(id, n, if (Net.near(id)) "In range" else "Away", { open(id) }) {
@@ -535,6 +556,7 @@ fun openFile(ctx: Context, path: String) {
     Column(Modifier.fillMaxSize()) {
         Header("Inbox", "Private messages and shared histories")
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp)) {
+        val _lv = Net.ver
             items(Net.incoming.toList()) { h ->
                 Panel(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                     Column(Modifier.padding(14.dp)) {
@@ -584,7 +606,9 @@ fun openFile(ctx: Context, path: String) {
     val load = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         u?.let { try { Net.loadHistory(ctx.contentResolver.openInputStream(it)!!.bufferedReader().readText()) } catch (_: Exception) { Toast.makeText(ctx, "Invalid history file", Toast.LENGTH_SHORT).show() } } }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
+        val _lv = Net.ver
         item {
+            rv()
             Panel(Modifier.fillMaxWidth()) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Avatar(Net.myName, 60.dp); Spacer(Modifier.width(14.dp))

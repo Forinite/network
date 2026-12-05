@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import androidx.core.content.FileProvider
 import java.io.File
 import androidx.core.location.LocationManagerCompat
@@ -598,13 +599,16 @@ fun openFile(ctx: Context, path: String) {
 // ---------------------------------------------------------------- me
 @Composable fun MeTab() {
     val v = Net.ver; val ctx = LocalContext.current; val cs = MaterialTheme.colorScheme
-    var qrImg by remember { mutableStateOf<ImageBitmap?>(null) }; var rn by remember { mutableStateOf(false) }; var del by remember { mutableStateOf(false) }
+    var qrImg by remember { mutableStateOf<ImageBitmap?>(null) }; var rn by remember { mutableStateOf(false) }; var ipDlg by remember { mutableStateOf(false) }; var del by remember { mutableStateOf(false) }
     val share = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.shareWithNetwork(u) { s -> if (s.isEmpty()) Toast.makeText(ctx, "Couldn't read that file", Toast.LENGTH_SHORT).show() else qrImg = qr(s) } }
     val scan = rememberLauncherForActivityResult(ScanContract()) { r -> r.contents?.let { Toast.makeText(ctx, Net.collect(it), Toast.LENGTH_LONG).show() } }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { u ->
         u?.let { ctx.contentResolver.openOutputStream(it)?.use { o -> o.write(Net.historyJson().toByteArray()) } } }
     val load = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         u?.let { try { Net.loadHistory(ctx.contentResolver.openInputStream(it)!!.bufferedReader().readText()) } catch (_: Exception) { Toast.makeText(ctx, "Invalid history file", Toast.LENGTH_SHORT).show() } } }
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { while (true) { delay(2000); tick++ } }
+    val diag = remember(tick) { Lan.diag() }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
         val _lv = Net.ver
         item {
@@ -619,6 +623,10 @@ fun openFile(ctx: Context, path: String) {
                     IconButton({ rn = true }) { Icon(Icons.Filled.Edit, "Change name") }
                 }
             }
+            Section("Computers")
+            OutlinedButton({ ipDlg = true }, Modifier.fillMaxWidth()) { Icon(Icons.Filled.Computer, null); Spacer(Modifier.width(8.dp)); Text("Connect to a PC by address") }
+            Text("PCs on the same Wi-Fi or hotspot connect automatically. Use this if yours doesn't show up.", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            Text(diag, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = cs.secondary)
             Section("Share files")
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button({ share.launch(arrayOf("*/*")) }, Modifier.weight(1f)) { Icon(Icons.Filled.QrCode2, null); Spacer(Modifier.width(6.dp)); Text("Share") }
@@ -656,6 +664,7 @@ fun openFile(ctx: Context, path: String) {
         if (Net.received.isNotEmpty()) item { Section("Received files") }
         items(Net.received.toList()) { FileRow(it) }
     }
+    if (ipDlg) Ask("PC address, e.g. 192.168.1.20", { Net.connectIp(it); Toast.makeText(ctx, "Connecting…", Toast.LENGTH_SHORT).show() }, { ipDlg = false })
     if (rn) Ask("New display name", { Net.rename(it) }, { rn = false })
     if (del) AlertDialog(onDismissRequest = { del = false }, title = { Text("Clear history?") }, text = { Text("This removes your activity history from this phone. Save it first if you want a copy.") },
         confirmButton = { TextButton({ Net.clearHistory(); del = false }) { Text("Clear") } }, dismissButton = { TextButton({ del = false }) { Text("Cancel") } })

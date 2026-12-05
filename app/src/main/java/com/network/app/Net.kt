@@ -28,12 +28,12 @@ import java.util.UUID
 fun JSONArray.objs() = (0 until length()).map { getJSONObject(it) }
 private fun w(k: String, d: JSONObject) = JSONObject().put("k", k).put("d", d)
 
-object Net {
+object Net : LanHost {
     private const val SID = "com.network.app.v1"
     lateinit var app: Context
     private lateinit var cc: ConnectionsClient
     var ver by mutableIntStateOf(0)
-    var myId = ""; var myName = ""
+    override var myId = ""; override var myName = ""
     val groups = LinkedHashMap<String, JSONObject>()
     val joined = mutableSetOf<String>()
     val posts = LinkedHashMap<String, JSONObject>()
@@ -103,6 +103,7 @@ object Net {
 
     fun start() {
         if (started || myName.isBlank()) return; started = true
+        Lan.start(this)   // Wi-Fi / hotspot link, also used to talk to the PC app
         startAdv(); startDisc(); h.postDelayed(tick, 30000)
     }
     fun restart() {
@@ -147,7 +148,9 @@ object Net {
     }
     fun peerEp(deviceId: String) = peers.entries.firstOrNull { it.value.startsWith("$deviceId|") }?.key
     fun near(deviceId: String) = deviceId == myId || peerEp(deviceId) != null
-    private fun send(id: String, o: JSONObject) { cc.sendPayload(id, Payload.fromBytes(o.toString().toByteArray())) }
+    private fun send(id: String, o: JSONObject) {
+        if (id.startsWith("lan:")) Lan.sendJson(id, o) else cc.sendPayload(id, Payload.fromBytes(o.toString().toByteArray()))
+    }
     private fun bcast(o: JSONObject, except: String? = null) = peers.keys.filter { it != except }.forEach { send(it, o) }
 
     private fun onConnected(ep: String) {
@@ -224,7 +227,12 @@ object Net {
                 if (ok) { offers[fid] = o; send(from, JSONObject().put("k", "fa").put("fid", fid)) }
             }
             "fa" -> sendFileTo(from, o.getString("fid"))
-            "fp" -> pidFid[o.getLong("pid")] = o.getString("fid")
+            "fp" -> {
+                val pid = o.getLong("pid"); val fid = o.getString("fid"); pidFid[pid] = fid
+                if (from.startsWith("lan:")) { xfers[pid] = JSONObject().put("name", offers[fid]?.optString("name") ?: "file").put("out", false)
+                    .put("total", offers[fid]?.optLong("size") ?: 0L).put("done", 0L).put("state", "active").put("pct", 0); ver++ }
+            }
+            "fe" -> finishLan(o.getLong("pid"))
             "fr" -> { val fid = o.getString("fid"); if (qrShares.containsKey(fid)) fileFor(fid)?.let { offer(from, fid, "f", "", nameOf(fid), it.length()) } }
         }
     }
@@ -357,6 +365,7 @@ object Net {
         val f = fileFor(fid) ?: return; val pid = peers[ep]?.substringBefore('|') ?: return
         val g = gfiles.firstOrNull { it.getString("fid") == fid }
         if (g != null && pid !in members(g.getString("g"))) return          // group files only go to group members
+        if (ep.startsWith("lan:")) { sendFileLan(ep, fid, f); return }
         val p = try { Payload.fromFile(f) } catch (_: Exception) { return }
         send(ep, JSONObject().put("k", "fp").put("fid", fid).put("pid", p.id))
         xfers[p.id] = JSONObject().put("name", nameOf(fid)).put("out", true).put("total", f.length()).put("done", 0L).put("state", "active")
@@ -482,6 +491,47 @@ object Net {
             }
         }
         if (ch) touch()
+    }
+    // ---- local-network (Wi-Fi / PC) file transfer ----
+    override val tmpDir: File get() = File(app.cacheDir, "lan").apply { mkdirs() }
+    override fun runMain(r: () -> Unit) { h.post { r() } }
+    override fun lanUp(link: String, who: String) { peers[link] = who; status = "Connected to ${peers.size} device(s)"; onConnected(link); touch() }
+    override fun lanDown(link: String) { peers.remove(link); touch() }
+    override fun lanJson(link: String, o: JSONObject) { try { handle(link, o) } catch (_: Exception) {} }
+    override fun lanProgress(pid: Long, bytes: Long) {
+        xfers[pid]?.let { x -> val t = x.optLong("total"); x.put("done", bytes); if (t > 0) x.put("pct", (bytes * 100 / t).toInt()); ver++ }
+    }
+    fun connectIp(ip: String) { Lan.connectTo(ip.trim()) }
+    private fun sendFileLan(ep: String, fid: String, f: File) {
+        val pid = Math.abs(UUID.randomUUID().mostSignificantBits)
+        send(ep, JSONObject().put("k", "fp").put("fid", fid).put("pid", pid))
+        val x = JSONObject().put("name", nameOf(fid)).put("out", true).put("total", f.length()).put("done", 0L).put("state", "active").put("pct", 0)
+        xfers[pid] = x; ver++
+        Thread {
+            var ok = true
+            try {
+                f.inputStream().use { ins ->
+                    val buf = ByteArray(65536); var sent = 0L; var last = -1
+                    while (true) {
+                        val n = ins.read(buf); if (n <= 0) break
+                        Lan.sendChunk(ep, pid, buf, n); sent += n
+                        val pct = if (f.length() > 0) (sent * 100 / f.length()).toInt() else 100
+                        if (pct != last) { last = pct; val s2 = sent; h.post { x.put("done", s2).put("pct", pct); ver++ } }
+                    }
+                }
+            } catch (_: Exception) { ok = false }
+            if (ok) Lan.sendJson(ep, JSONObject().put("k", "fe").put("pid", pid))
+            h.post { x.put("state", if (ok) "done" else "failed"); ver++ }
+        }.start()
+    }
+    private fun finishLan(pid: Long) {
+        val fid = pidFid[pid] ?: return; val off = offers[fid] ?: return
+        val part = File(tmpDir, "$pid.part")
+        val dst = File(File(app.filesDir, "in").apply { mkdirs() }, "${off.getString("fid")}_${off.optString("name", "file")}")
+        Thread {
+            val ok = try { if (!part.renameTo(dst)) { part.inputStream().use { i -> dst.outputStream().use { i.copyTo(it) } }; part.delete() }; true } catch (_: Exception) { false }
+            h.post { completeFile(pid, off, dst, ok) }
+        }.start()
     }
     fun clearXfers() { xfers.entries.removeAll { it.value.optString("state") != "active" }; ver++ }
 

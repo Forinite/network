@@ -53,6 +53,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import android.widget.VideoView
+import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.delay
 import androidx.core.content.FileProvider
 import java.io.File
@@ -703,8 +705,10 @@ fun openFile(ctx: Context, path: String) {
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) { while (true) { delay(250); tick++ } }
     var here by remember { mutableStateOf(true) }
+    var low by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.audioStart(gid, u, here) { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() } }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.audioStart(gid, u, here, false, low) { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() } }
+    val pickVideo = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.audioStart(gid, u, here, true, low) { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() } }
     val g = Net.groups[gid] ?: return
     val others = Net.presentOthers(gid)
     val cur = Net.aus.values.lastOrNull { it.optString("g") == gid }
@@ -723,10 +727,16 @@ fun openFile(ctx: Context, path: String) {
                 Button({ pick.launch(arrayOf("audio/*")) }, Modifier.fillMaxWidth().padding(top = 12.dp).height(52.dp), enabled = Net.joined.contains(gid)) {
                     Icon(Icons.Filled.MusicNote, null); Spacer(Modifier.width(8.dp)); Text("Choose audio & play for everyone")
                 }
+                OutlinedButton({ pickVideo.launch(arrayOf("video/*")) }, Modifier.fillMaxWidth().padding(top = 8.dp), enabled = Net.joined.contains(gid)) {
+                    Icon(Icons.Filled.Movie, null); Spacer(Modifier.width(8.dp)); Text("Play a video (others hear its audio)")
+                }
                 Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Switch(here, { here = it }); Spacer(Modifier.width(10.dp)); Text("Also play on this device")
                 }
-                Text("The file is sent to everyone here first. When every device has confirmed, playback starts together, at least 15 seconds later.",
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(low, { low = it }); Spacer(Modifier.width(10.dp)); Text("Smaller & faster (mono) for slow connections")
+                }
+                Text("The first part (10% or 1 MB) is sent to everyone first. When every device has it, a start time at least 15 seconds away is set, and the rest streams in while it plays.",
                     style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
             }
             if (cur != null) item { AudioCard(cur, tick) }
@@ -741,18 +751,22 @@ fun openFile(ctx: Context, path: String) {
     Panel(Modifier.fillMaxWidth().padding(top = 14.dp)) {
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.GraphicEq, null, tint = cs.primary); Spacer(Modifier.width(10.dp))
+                Icon(if (au.optBoolean("video")) Icons.Filled.Movie else Icons.Filled.GraphicEq, null, tint = cs.primary); Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(au.getString("name"), fontWeight = FontWeight.Bold, maxLines = 1)
-                    Text(if (mine) "You started this" else "From ${au.optString("byName")}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    Text((if (mine) "You started this" else "From ${au.optString("byName")}") + if (au.optBoolean("video")) " · video, audio only here" else "",
+                        style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                 }
             }
+            if (mine && au.optBoolean("video") && au.optBoolean("here") && state != "error") { Spacer(Modifier.height(12.dp)); VideoSurface(au) }
             Spacer(Modifier.height(12.dp))
             val heading = when {
                 state == "error" -> au.optString("err", "Can't play this file")
                 state == "stopped" -> "Stopped"
                 state == "done" -> "Finished"
-                state == "sending" -> "Sending to everyone…"
+                state == "preparing" -> "Preparing the audio…"
+                state == "sending" -> "Sending the first part…"
+                state == "receiving" -> "Receiving the first part… ${au.optInt("pct")}%"
                 state == "ready" -> "Ready. Waiting for the start"
                 state == "scheduled" && left > 0 -> "Starts in ${(left + 999) / 1000} s"
                 state == "scheduled" && mine && !au.optBoolean("here", true) -> "Playing on the other devices"
@@ -762,7 +776,7 @@ fun openFile(ctx: Context, path: String) {
             if (mine && state == "sending") {
                 val targets = Net.auTargets[fid].orEmpty(); val acks = Net.auAcks[fid].orEmpty()
                 val ready = targets.keys.count { it in acks }
-                Text("$ready of ${targets.size} devices have the file", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium)
+                Text("$ready of ${targets.size} devices have the first part", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium)
                 LinearProgressIndicator(progress = { if (targets.isEmpty()) 0f else ready / targets.size.toFloat() }, Modifier.fillMaxWidth().padding(vertical = 8.dp))
                 targets.forEach { (id, n) ->
                     Row(Modifier.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -776,10 +790,36 @@ fun openFile(ctx: Context, path: String) {
                     Spacer(Modifier.width(8.dp)); TextButton({ Net.audioStopAll(fid) }) { Text("Cancel") }
                 }
             }
+            if (mine && (state == "scheduled" || state == "playing") && au.optInt("sentPct", 100) < 100)
+                Text("Streaming the rest to the others: ${au.optInt("sentPct")}%", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            if (!mine && (state == "ready" || state == "scheduled" || state == "playing") && au.optInt("pct") < 100)
+                Text("Buffered: ${au.optInt("pct")}%", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
             if (state == "scheduled" || state == "playing")
                 OutlinedButton({ Net.audioStopAll(fid) }, Modifier.padding(top = 12.dp)) { Icon(Icons.Filled.Stop, null); Spacer(Modifier.width(8.dp)); Text("Stop for everyone") }
             if (!mine && (state == "ready" || state == "scheduled"))
                 Text(Net.syncInfo(au.optString("by")), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
         }
     }
+}
+
+@Composable fun VideoSurface(au: JSONObject) {
+    val uri = remember(au.optString("uri")) { Uri.parse(au.optString("uri")) }
+    var ready by remember { mutableStateOf(false) }
+    var view by remember { mutableStateOf<VideoView?>(null) }
+    val state = au.optString("state")
+    AndroidView(factory = { c -> VideoView(c).apply { setVideoURI(uri); setOnPreparedListener { seekTo(1); ready = true } } },
+        update = { view = it }, modifier = Modifier.fillMaxWidth().aspectRatio(16 / 9f).clip(RoundedCornerShape(12.dp)))
+    LaunchedEffect(ready, state) {
+        val vw = view ?: return@LaunchedEffect
+        if (!ready) return@LaunchedEffect
+        if (state == "stopped") { vw.pause(); return@LaunchedEffect }
+        if (state == "scheduled") {   // the video starts at the shared start time, together with the other devices' audio
+            val start = Net.startLocal(au)
+            while (System.currentTimeMillis() < start - 3) delay(2)
+            val late = System.currentTimeMillis() - start
+            if (late > 150) vw.seekTo(late.toInt())
+            vw.start()
+        }
+    }
+    DisposableEffect(Unit) { onDispose { view?.stopPlayback() } }
 }

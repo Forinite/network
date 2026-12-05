@@ -10,6 +10,13 @@ import android.content.Intent
 import android.bluetooth.BluetoothManager
 import android.content.ContentValues
 import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import android.media.MediaPlayer
 import java.util.concurrent.ConcurrentHashMap
 import android.net.Uri
@@ -107,7 +114,7 @@ object Net : LanHost {
     fun start() {
         if (started || myName.isBlank()) return; started = true
         Lan.start(this)   // Wi-Fi / hotspot link, also used to talk to the PC app
-        h.postDelayed(hb, 2000)
+        startAudioLoops()
         startAdv(); startDisc(); h.postDelayed(tick, 30000)
     }
     fun restart() {
@@ -172,12 +179,16 @@ object Net : LanHost {
             }
         }
         gfiles.toList().forEach { if (pid in members(it.getString("g"))) offerRec(ep, it) }
+        audioOnConnect(ep, pid)
         pendingReq.filter { it.first == pid }.forEach { send(ep, JSONObject().put("k", "fr").put("fid", it.second)); pendingReq.remove(it) }
     }
 
     private val payCb = object : PayloadCallback() {
         override fun onPayloadReceived(ep: String, p: Payload) {
-            if (p.type == Payload.Type.BYTES) { try { handle(ep, JSONObject(String(p.asBytes()!!))) } catch (_: Exception) {} }
+            if (p.type == Payload.Type.BYTES) {
+                val bb = p.asBytes()!!
+                if (bb.isNotEmpty() && bb[0] == 0x41.toByte()) handleBin(ep, bb) else { try { handle(ep, JSONObject(String(bb))) } catch (_: Exception) {} }
+            }
             else if (p.type == Payload.Type.FILE) {
                 filePay[p.id] = p
                 xfers[p.id] = JSONObject().put("name", pidFid[p.id]?.let { offers[it]?.optString("name") } ?: "file")
@@ -237,7 +248,7 @@ object Net : LanHost {
                     .put("total", offers[fid]?.optLong("size") ?: 0L).put("done", 0L).put("state", "active").put("pct", 0); ver++ }
             }
             "fe" -> finishLan(o.getLong("pid"))
-            "ap", "aa", "ago", "astop", "at1", "at2" -> handleAudio(from, o)
+            "ap", "as", "an", "aa", "ago", "astop", "at1", "at2" -> handleAudio(from, o)
             "fr" -> { val fid = o.getString("fid"); if (qrShares.containsKey(fid)) fileFor(fid)?.let { offer(from, fid, "f", "", nameOf(fid), it.length()) } }
         }
     }
@@ -441,12 +452,6 @@ object Net : LanHost {
         if (off.getString("kind") == "hf") {
             try { incoming.add(JSONObject().put("id", UUID.randomUUID().toString()).put("from", off.optString("byName")).put("entries", JSONArray(dst.readText()))) } catch (_: Exception) {}
             dst.delete(); notify("History received", "${off.optString("byName")} shared their history with you")
-        } else if (off.getString("kind") == "au") {
-            if (!haveFid(fid)) {
-                gfiles.add(JSONObject().put("fid", fid).put("g", g).put("name", name).put("path", dst.absolutePath).put("by", off.optString("by")).put("byName", off.optString("byName")).put("au", true))
-                offerToMembers(gfiles.last())
-                onAudioReady(fid, g, name, dst.absolutePath, off.optString("by"), off.optString("byName"))
-            }
         } else if (!haveFid(fid)) {
             val pub = publicCopy(dst, name, g)
             received.add(JSONObject().put("fid", fid).put("name", name).put("path", dst.absolutePath).put("from", off.optString("byName")).put("g", g).put("pub", pub))
@@ -505,30 +510,54 @@ object Net : LanHost {
         }
         if (ch) touch()
     }
-    // ---------- synchronized audio rooms ----------
-    // 1) the file is offered to every member (and relayed on), 2) each device confirms with an "aa" message,
-    // 3) when all present devices confirmed, the starter floods "ago" with a start time >= 16 s away (in the starter's clock),
-    // 4) every device converts that time to its own clock using an NTP-style offset measured against the starter.
+    // ---------- synchronized audio rooms (progressive streaming) ----------
+    // The starter converts the audio to small ADPCM blocks and streams them in packets. The first part (10% or 1 MB, whichever is less)
+    // goes out first; every device confirms it; then the starter sets a start time >= 16 s away and floods it. The rest of the audio keeps
+    // streaming (and is relayed / re-requested if a packet is missed) into the same buffer that playback reads from, so there are no breaks.
     private const val LEAD_MS = 16_000L
     val presence = HashMap<String, HashMap<String, Pair<String, Long>>>()   // room -> device -> (name, last seen)
-    val aus = LinkedHashMap<String, JSONObject>()                          // audio sessions by file id
+    val aus = LinkedHashMap<String, JSONObject>()                          // audio sessions by id
     val auTargets = HashMap<String, Map<String, String>>()
     val auAcks = HashMap<String, MutableMap<String, String>>()
+    private val streams = HashMap<String, AStream>()
+    private val streamsBySid = HashMap<Int, AStream>()
+    private val hdrs = HashMap<String, JSONObject>()
+    private val lastCmd = HashMap<String, JSONObject>()
     private val pendingCmd = HashMap<String, JSONObject>()
+    private val stalled = HashMap<String, Int>()
     private val auOff = ConcurrentHashMap<String, Long>()                  // starter id -> (starter clock - my clock)
     private val auRtt = ConcurrentHashMap<String, Long>()
-    private val auStop = ConcurrentHashMap.newKeySet<String>()
+    private val auStop: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
     private val seenMid = LinkedHashSet<String>()
-    private val hb = object : Runnable { override fun run() {
+    private var loopsOn = false
+
+    private fun startAudioLoops() {
+        if (loopsOn) return; loopsOn = true
+        audDir().listFiles()?.forEach { it.delete() }
+        postLater(2000) { beatTick() }; postLater(2500) { pullTick() }
+    }
+    private fun beatTick() {
         joined.filter { groups[it]?.optString("type") == "audio" }.forEach { g -> flood(JSONObject().put("k", "ap").put("g", g).put("id", myId).put("name", myName)) }
-        h.postDelayed(this, 5000)
-    } }
+        postLater(5000) { beatTick() }
+    }
+    /** Every 1.5 s: if a stream stalled, ask neighbours for the first missing block (repairs gaps, serves late joiners and relay chains). */
+    private fun pullTick() {
+        for ((fid, st) in streams.toMap()) {
+            val au = aus[fid] ?: continue
+            if (au.optBoolean("mine") || st.have >= st.total || fid in auStop) continue
+            val from = st.firstMissingFrom(st.playIdx)
+            if (from < st.total && stalled[fid] == from) peers.keys.forEach { send(it, JSONObject().put("k", "an").put("fid", fid).put("i", from)) }
+            stalled[fid] = from
+        }
+        postLater(1500) { pullTick() }
+    }
     private fun once(o: JSONObject): Boolean {
         val m = o.optString("mid"); if (m.isEmpty()) return true
         if (!seenMid.add(m)) return false
         if (seenMid.size > 3000) seenMid.remove(seenMid.first()); return true
     }
     private fun flood(o: JSONObject) { val m = UUID.randomUUID().toString().take(10); o.put("mid", m); seenMid.add(m); bcast(o) }
+    private fun bcastBin(b: ByteArray, except: String?) = peers.keys.filter { it != except }.forEach { sendBin(it, b) }
     fun presentOthers(g: String): Map<String, String> {
         val now = System.currentTimeMillis()
         return presence[g]?.filter { it.key != myId && now - it.value.second < 15_000 }?.mapValues { it.value.first } ?: emptyMap()
@@ -538,19 +567,37 @@ object Net : LanHost {
 
     private fun syncWith(sender: String, rounds: Int) {
         var n = 0
-        val r = object : Runnable { override fun run() {
+        fun tick() {
             if (n++ >= rounds) return
             flood(JSONObject().put("k", "at1").put("to", sender).put("from", myId).put("t0", System.currentTimeMillis()))
-            h.postDelayed(this, 700)
-        } }
-        h.post(r)
+            postLater(700) { tick() }
+        }
+        postMain { tick() }
     }
+
     private fun handleAudio(from: String, o: JSONObject) {
         when (o.getString("k")) {
             "ap" -> if (once(o)) {
                 val g = o.getString("g"); val id = o.getString("id")
                 if (id != myId) { val m = presence.getOrPut(g) { HashMap() }; val fresh = !m.containsKey(id); m[id] = o.getString("name") to System.currentTimeMillis(); if (fresh) ver++ }
                 bcast(o, from)
+            }
+            "as" -> if (once(o)) {   // a stream was announced: get ready to receive it
+                val fid = o.getString("fid"); val g = o.getString("g")
+                if (g in joined && !streams.containsKey(fid) && o.getString("by") != myId) {
+                    val st = AStream(fid, o.getInt("rate"), o.getInt("ch"), o.getInt("total"), o.getInt("head"), File(audDir(), "$fid.apcm"))
+                    streams[fid] = st; streamsBySid[st.sid] = st; hdrs[fid] = o
+                    aus[fid] = JSONObject().put("fid", fid).put("g", g).put("name", o.getString("name")).put("by", o.getString("by")).put("byName", o.optString("byName"))
+                        .put("mine", false).put("video", o.optBoolean("video")).put("state", "receiving").put("at", 0L).put("pct", 0)
+                    syncWith(o.getString("by"), 8); ver++
+                }
+                bcast(o, from)
+            }
+            "an" -> {   // a neighbour asks for blocks starting at i
+                val st = streams[o.getString("fid")] ?: return
+                val i = o.getInt("i"); if (!st.has(i)) return
+                var n = 1; while (n < st.maxBlocks() && st.has(i + n)) n++
+                st.pack(i, n)?.let { sendBin(from, it) }
             }
             "aa" -> if (once(o)) { val fid = o.getString("fid"); auAcks.getOrPut(fid) { mutableMapOf() }[o.getString("id")] = o.getString("name"); maybeSchedule(fid); ver++; bcast(o, from) }
             "ago" -> if (once(o)) { onPlayCmd(o); bcast(o, from) }
@@ -567,6 +614,65 @@ object Net : LanHost {
             }
         }
     }
+
+    /** A packet of audio blocks arrived (from the starter, a relay, or in answer to a request). */
+    fun handleBin(from: String, b: ByteArray) {
+        if (b.size < 11 || b[0] != 0x41.toByte()) return
+        val bb = ByteBuffer.wrap(b); bb.get()
+        val sid = bb.int; val first = bb.int; val count = bb.short.toInt() and 0xFFFF
+        val st = streamsBySid[sid] ?: return
+        var fresh = 0
+        for (k in 0 until count) {
+            val off = 11 + k * st.blockBytes; if (off + st.blockBytes > b.size) break
+            if (st.put(first + k, b.copyOfRange(off, off + st.blockBytes))) fresh++
+        }
+        if (fresh > 0) { bcastBin(b, from); checkHead(st) }
+    }
+    private fun checkHead(st: AStream) {
+        val fid = st.fid; val au = aus[fid] ?: return
+        val pct = if (st.total > 0) st.have * 100 / st.total else 0
+        var changed = pct != au.optInt("pct", -1); au.put("pct", pct)
+        if (!st.acked && st.contig >= minOf(st.head, st.total)) {
+            st.acked = true
+            if (au.optString("state") == "receiving") au.put("state", "ready")
+            flood(JSONObject().put("k", "aa").put("fid", fid).put("g", au.getString("g")).put("id", myId).put("name", myName))
+            notify("Audio ready", "\"${au.getString("name")}\" from ${au.optString("byName")} will start soon")
+            pendingCmd.remove(fid)?.let { onPlayCmd(it) }; changed = true
+        }
+        if (changed) ver++
+    }
+    /** Introduce a newly connected neighbour to the sessions we know about. */
+    private fun audioOnConnect(ep: String, pid: String) {
+        hdrs.forEach { (fid, hd) ->
+            if (pid in members(hd.getString("g")) && aus[fid]?.optString("state") !in listOf("stopped", "done", "error")) { send(ep, hd); lastCmd[fid]?.let { send(ep, it) } }
+        }
+    }
+
+    private fun announce(fid: String, gid: String, st: AStream) {
+        val au = aus[fid] ?: return
+        val hdr = JSONObject().put("k", "as").put("fid", fid).put("g", gid).put("name", au.getString("name")).put("by", myId).put("byName", myName)
+            .put("rate", st.rate).put("ch", st.ch).put("total", st.total).put("head", st.head).put("video", au.optBoolean("video"))
+        hdrs[fid] = hdr; au.put("state", "sending").put("total", st.total).put("head", st.head)
+        flood(hdr); pump(fid, st); ver++
+    }
+    /** Pushes packets to directly connected members: the first part at full speed, the rest at about twice real time. */
+    private fun pump(fid: String, st: AStream) {
+        var ptr = 0
+        fun tick() {
+            val au = aus[fid] ?: return
+            if (fid in auStop || ptr >= st.total) return
+            val n = minOf(st.maxBlocks(), st.total - ptr)
+            if (st.contig >= ptr + n) {
+                val pk = st.pack(ptr, n)
+                if (pk != null) { val mem = members(au.getString("g")).keys; peers.forEach { (ep, v) -> if (v.substringBefore('|') in mem) sendBin(ep, pk) } }
+                ptr += n
+                val pct = ptr * 100 / st.total; if (pct != au.optInt("sentPct", -1)) { au.put("sentPct", pct); ver++ }
+                postLater(if (ptr <= st.head) 4L else (n * st.msPerBlock / 2).toLong()) { tick() }
+            } else postLater(40) { tick() }
+        }
+        postMain { tick() }
+    }
+
     private fun maybeSchedule(fid: String) {
         val au = aus[fid] ?: return
         if (!au.optBoolean("mine") || au.optString("state") != "sending") return
@@ -578,83 +684,166 @@ object Net : LanHost {
         val au = aus[fid] ?: return; if (au.optString("state") != "sending") return
         val at = System.currentTimeMillis() + LEAD_MS
         au.put("state", "scheduled").put("at", at)
-        flood(JSONObject().put("k", "ago").put("fid", fid).put("g", au.getString("g")).put("by", myId).put("at", at))
+        val cmd = JSONObject().put("k", "ago").put("fid", fid).put("g", au.getString("g")).put("by", myId).put("at", at)
+        lastCmd[fid] = cmd; flood(cmd)
         log("Scheduled \"${au.getString("name")}\" to play for everyone in the room")
-        if (au.optBoolean("here")) playLocal(fid, myId)
+        if (au.optBoolean("here") && !au.optBoolean("video")) playLocal(fid, myId)      // a video plays itself on this device
         touch()
     }
     private fun onPlayCmd(o: JSONObject) {
         val fid = o.getString("fid"); val au = aus[fid]
-        if (au == null) { pendingCmd[fid] = o; return }          // file still arriving: remember the command
+        if (au == null) { pendingCmd[fid] = o; return }
         if (au.optString("state") == "stopped") return
+        lastCmd[fid] = o
         au.put("at", o.getLong("at")).put("by", o.getString("by")).put("state", "scheduled"); ver++
         syncWith(o.getString("by"), 4)
         playLocal(fid, o.getString("by"))
-    }
-    private fun onAudioReady(fid: String, g: String, name: String, path: String, by: String, byName: String) {
-        aus[fid] = JSONObject().put("fid", fid).put("g", g).put("name", name).put("path", path).put("by", by).put("byName", byName).put("mine", false).put("state", "ready").put("at", 0L)
-        prepareAudio(fid, path); syncWith(by, 8)
-        flood(JSONObject().put("k", "aa").put("fid", fid).put("g", g).put("id", myId).put("name", myName))
-        notify("Audio ready", "\"$name\" from $byName will start soon")
-        pendingCmd.remove(fid)?.let { onPlayCmd(it) }
-        touch()
-    }
-    fun audioStart(gid: String, uri: Uri, here: Boolean, onMsg: (String) -> Unit) {
-        val targets = presentOthers(gid)
-        if (targets.isEmpty()) { onMsg("Nobody else is in this room right now"); return }
-        val fid = newFid()
-        Thread {
-            try {
-                val f = copyIn(uri, fid)
-                h.post { beginAudio(gid, fid, f, here, targets); onMsg("Sending to ${targets.size} device(s)…") }
-            } catch (_: Exception) { h.post { onMsg("Couldn't read that file") } }
-        }.start()
-    }
-    private fun beginAudio(gid: String, fid: String, f: File, here: Boolean, targets: Map<String, String>) {
-        val name = f.name.substringAfter('_')
-        gfiles.add(JSONObject().put("fid", fid).put("g", gid).put("name", name).put("path", f.absolutePath).put("by", myId).put("byName", myName).put("au", true))
-        aus[fid] = JSONObject().put("fid", fid).put("g", gid).put("name", name).put("path", f.absolutePath).put("by", myId).put("byName", myName)
-            .put("mine", true).put("here", here).put("state", "sending").put("at", 0L)
-        auTargets[fid] = targets; auAcks[fid] = mutableMapOf()
-        log("Started audio \"$name\" in \"${groups[gid]?.optString("name")}\"")
-        offerToMembers(gfiles.last()); if (here) prepareAudio(fid, f.absolutePath); touch()
     }
     fun audioStopAll(fid: String) {
         val au = aus[fid] ?: return
         stopAudio(fid); flood(JSONObject().put("k", "astop").put("fid", fid).put("g", au.getString("g"))); touch()
     }
-    private fun stopAudio(fid: String) {
-        auStop.add(fid); pendingCmd.remove(fid)
-        players.remove(fid)?.let { try { it.stop() } catch (_: Exception) {}; try { it.release() } catch (_: Exception) {} }
-        aus[fid]?.put("state", "stopped"); ver++
+    private fun stopAudio(fid: String) { auStop.add(fid); pendingCmd.remove(fid); aus[fid]?.put("state", "stopped"); ver++ }
+
+    // ---- Android: platform pieces ----
+    private fun sendBin(id: String, b: ByteArray) { if (id.startsWith("lan:")) Lan.sendBin(id, b) else cc.sendPayload(id, Payload.fromBytes(b)) }
+    private fun postMain(r: () -> Unit) { h.post { r() } }
+    private fun postLater(ms: Long, r: () -> Unit) { h.postDelayed({ r() }, ms) }
+    private fun audDir() = File(app.filesDir, "aud").apply { mkdirs() }
+
+    /** [video] = the picked file is a video: its audio is extracted and streamed, the video itself plays only on this phone. */
+    fun audioStart(gid: String, uri: Uri, here: Boolean, video: Boolean, low: Boolean, onMsg: (String) -> Unit) {
+        val targets = presentOthers(gid)
+        if (targets.isEmpty()) { onMsg("Nobody else is in this room right now"); return }
+        val fid = newFid(); var name = if (video) "video" else "audio"
+        app.contentResolver.query(uri, null, null, null, null)?.use {
+            if (it.moveToFirst()) { val i = it.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (i >= 0) name = it.getString(i) }
+        }
+        aus[fid] = JSONObject().put("fid", fid).put("g", gid).put("name", name).put("by", myId).put("byName", myName).put("mine", true).put("here", here)
+            .put("video", video).put("state", "preparing").put("at", 0L).put("pct", 0).apply { if (video) put("uri", uri.toString()) }
+        auTargets[fid] = targets; auAcks[fid] = mutableMapOf()
+        log("Started ${if (video) "video" else "audio"} \"$name\" in \"${groups[gid]?.optString("name")}\""); touch()
+        Thread { encodeFrom(uri, fid, gid, low, onMsg) }.start()
     }
-    private val players = ConcurrentHashMap<String, MediaPlayer>()
-    private fun prepareAudio(fid: String, path: String) {
-        Thread {
-            try {
-                val mp = MediaPlayer()
-                mp.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                mp.setDataSource(path); mp.prepare(); players[fid] = mp
-            } catch (_: Exception) { h.post { aus[fid]?.put("state", "error")?.put("err", "This phone can't play that file"); ver++ } }
-        }.start()
-    }
-    /** Waits (precisely) until the start time in this device's own clock, then starts the already prepared player. */
-    private fun playLocal(fid: String, by: String) {
-        auStop.remove(fid)
-        Thread {
-            val t0 = System.currentTimeMillis()
-            while (players[fid] == null && System.currentTimeMillis() - t0 < 120_000 && fid !in auStop) Thread.sleep(100)
-            val mp = players[fid] ?: return@Thread
-            fun target() = (aus[fid]?.optLong("at") ?: 0L) - (if (by == myId) 0L else auOff[by] ?: 0L)   // re-read: the offset keeps improving
-            while (fid !in auStop) {
-                val d = target() - System.currentTimeMillis(); if (d <= 0) break
-                Thread.sleep(if (d > 100) minOf(d - 50, 200L) else 1L)
+
+    /** Decodes the file's audio track and turns it into ADPCM blocks as it goes; the announcement goes out as soon as the format is known. */
+    private fun encodeFrom(uri: Uri, fid: String, gid: String, low: Boolean, onMsg: (String) -> Unit) {
+        val ex = MediaExtractor(); var codec: MediaCodec? = null
+        fun fail(m: String) { postMain { aus[fid]?.put("state", "error")?.put("err", m); ver++; onMsg(m) } }
+        try {
+            ex.setDataSource(app, uri, null)
+            var tr = -1
+            for (i in 0 until ex.trackCount) if (ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) { tr = i; break }
+            if (tr < 0) { fail("That file has no audio"); return }
+            ex.selectTrack(tr); val fmt = ex.getTrackFormat(tr)
+            val durUs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) fmt.getLong(MediaFormat.KEY_DURATION) else 0L
+            if (durUs <= 0) { fail("Can't read the length of that file"); return }
+            codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            codec.configure(fmt, null, null, 0); codec.start()
+            val info = MediaCodec.BufferInfo()
+            var st: AStream? = null; var inCh = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT); var sch = 2
+            var buf = ShortArray(Adpcm.S * 2 * 4); var n = 0; var block = 0
+            var inDone = false; var outDone = false
+            fun begin(rate: Int) {
+                sch = if (low) 1 else minOf(inCh, 2)
+                val total = Math.ceil(durUs / 1e6 * rate / Adpcm.S).toInt().coerceAtLeast(1)
+                val head = minOf(Math.ceil(total * 0.10).toInt(), 1_000_000 / (sch * Adpcm.CH_BYTES)).coerceIn(1, total)   // 10% or 1 MB, whichever is less
+                val s = AStream(fid, rate, sch, total, head, File(audDir(), "$fid.apcm")); st = s
+                buf = ShortArray(Adpcm.S * sch * 2)
+                postMain { streams[fid] = s; streamsBySid[s.sid] = s; announce(fid, gid, s) }
             }
-            if (fid in auStop) return@Thread
-            val late = System.currentTimeMillis() - target()
-            try { if (late > 120) mp.seekTo(late.toInt()); mp.start() } catch (_: Exception) {}
-            h.post { aus[fid]?.put("state", "playing"); mp.setOnCompletionListener { aus[fid]?.put("state", "done"); ver++ }; ver++ }
-        }.start()
+            fun add(sh: ShortArray) {
+                val frames = sh.size / inCh
+                if (n + frames * sch > buf.size) buf = buf.copyOf(maxOf(buf.size * 2, n + frames * sch))
+                for (f in 0 until frames) {
+                    if (sch == 1) { var sum = 0; for (c in 0 until inCh) sum += sh[f * inCh + c]; buf[n++] = (sum / inCh).toShort() }
+                    else { buf[n++] = sh[f * inCh]; buf[n++] = sh[f * inCh + 1] }
+                }
+                val bs = Adpcm.S * sch; var off = 0
+                while (n - off >= bs) { st?.put(block++, Adpcm.encodeBlock(buf.copyOfRange(off, off + bs), sch)); off += bs }
+                if (off > 0) { System.arraycopy(buf, off, buf, 0, n - off); n -= off }
+            }
+            while (!outDone && fid !in auStop) {
+                if (!inDone) {
+                    val ii = codec.dequeueInputBuffer(10_000)
+                    if (ii >= 0) {
+                        val ib = codec.getInputBuffer(ii)!!; val sz = ex.readSampleData(ib, 0)
+                        if (sz < 0) { codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
+                        else { codec.queueInputBuffer(ii, 0, sz, ex.sampleTime, 0); ex.advance() }
+                    }
+                }
+                val oi = codec.dequeueOutputBuffer(info, 10_000)
+                if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val of = codec.outputFormat; inCh = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    if (st == null) begin(of.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+                } else if (oi >= 0) {
+                    if (st == null) { val of = codec.outputFormat; inCh = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT); begin(of.getInteger(MediaFormat.KEY_SAMPLE_RATE)) }
+                    val ob = codec.getOutputBuffer(oi)!!
+                    ob.position(info.offset); ob.limit(info.offset + info.size)
+                    val sb = ob.order(ByteOrder.nativeOrder()).asShortBuffer(); val sh = ShortArray(sb.remaining()); sb.get(sh)
+                    add(sh); codec.releaseOutputBuffer(oi, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
+                }
+            }
+            if (fid in auStop) return
+            val s = st ?: run { fail("Couldn't decode that file"); return }
+            val bs = Adpcm.S * sch
+            if (n > 0) { val last = ShortArray(bs); System.arraycopy(buf, 0, last, 0, n); s.put(block++, Adpcm.encodeBlock(last, sch)); n = 0 }
+            val zero = ShortArray(bs); while (block < s.total) s.put(block++, Adpcm.encodeBlock(zero, sch))   // pad to the announced length
+        } catch (e: Exception) { fail("Couldn't read that audio: ${e.message}") }
+        finally { try { codec?.stop(); codec?.release() } catch (_: Exception) {}; try { ex.release() } catch (_: Exception) {} }
+    }
+
+    private fun playLocal(fid: String, by: String) {
+        auStop.remove(fid); val st = streams[fid] ?: return
+        Thread { try { engine(fid, by, st) } catch (_: Exception) { postMain { aus[fid]?.put("state", "error")?.put("err", "Playback failed"); ver++ } } }.start()
+    }
+    /**
+     * Plays the stream gaplessly: the first ~0.4 s is written into the AudioTrack before the start time, play() is called at the exact
+     * start time (in this phone's clock), then blocks are decoded and appended as they are needed. A missing block becomes silence of
+     * the same length so the timeline stays locked to the other devices.
+     */
+    private fun engine(fid: String, by: String, st: AStream) {
+        fun target() = (aus[fid]?.optLong("at") ?: 0L) - (if (by == myId) 0L else auOff[by] ?: 0L)
+        val ch = st.ch; val rate = st.rate
+        val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val buf = maxOf(AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT), rate * ch * 2)
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(rate).setChannelMask(mask).build())
+            .setBufferSizeInBytes(buf).setTransferMode(AudioTrack.MODE_STREAM).build()
+        try {
+            val t0 = System.currentTimeMillis()
+            while (st.contig < minOf(st.head, st.total) && fid !in auStop && System.currentTimeMillis() - t0 < 180_000) Thread.sleep(100)
+            if (fid in auStop) return
+            var idx = 0; val late0 = System.currentTimeMillis() - target()
+            if (late0 > 0) idx = (late0 / st.msPerBlock).toInt()          // started late: join in at the right place
+            val first = idx
+            fun write(i: Int) {
+                var blk = st.get(i); var w = 0
+                while (blk == null && w < 400 && fid !in auStop) { Thread.sleep(20); w += 20; blk = st.get(i) }   // give a late packet a moment
+                val pcm = if (blk != null) Adpcm.decodeBlock(blk, ch) else ShortArray(Adpcm.S * ch)
+                track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+            }
+            val pre = (400 / st.msPerBlock).toInt() + 1
+            for (k in 0 until pre) { if (idx < st.total) { write(idx); idx++ } }
+            while (fid !in auStop) { val d = target() - System.currentTimeMillis(); if (d <= 0) break; Thread.sleep(if (d > 100) minOf(d - 50, 200L) else 1L) }
+            if (fid in auStop) return
+            track.play(); postMain { aus[fid]?.put("state", "playing"); ver++ }
+            var checks = 0
+            while (idx < st.total && fid !in auStop) {
+                write(idx); idx++; st.playIdx = idx
+                if (++checks % 40 == 0) {   // stay locked to real time: skip ahead if we fell behind
+                    val expected = System.currentTimeMillis() - target() + first * st.msPerBlock
+                    val played = first * st.msPerBlock + track.playbackHeadPosition * 1000.0 / rate
+                    val lag = expected - played
+                    if (lag > 300) idx += (lag / st.msPerBlock).toInt()
+                }
+            }
+            val end = System.currentTimeMillis() + 4000
+            while (fid !in auStop && System.currentTimeMillis() < end && track.playbackHeadPosition < (idx - first) * Adpcm.S) Thread.sleep(50)
+            if (fid !in auStop) postMain { aus[fid]?.put("state", "done"); ver++ }
+        } finally { try { track.stop() } catch (_: Exception) {}; track.release() }
     }
 
     // ---- local-network (Wi-Fi / PC) file transfer ----
@@ -666,6 +855,7 @@ object Net : LanHost {
     override fun lanProgress(pid: Long, bytes: Long) {
         xfers[pid]?.let { x -> val t = x.optLong("total"); x.put("done", bytes); if (t > 0) x.put("pct", (bytes * 100 / t).toInt()); ver++ }
     }
+    override fun lanBin(link: String, data: ByteArray) { handleBin(link, data) }
     fun connectIp(ip: String) { Lan.connectTo(ip.trim()) }
     private fun sendFileLan(ep: String, fid: String, f: File) {
         val pid = Math.abs(UUID.randomUUID().mostSignificantBits)

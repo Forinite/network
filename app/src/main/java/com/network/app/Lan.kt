@@ -19,12 +19,13 @@ interface LanHost {
     fun lanDown(link: String)
     fun lanJson(link: String, o: JSONObject)
     fun lanProgress(pid: Long, bytes: Long)
+    fun lanBin(link: String, data: ByteArray)
 }
 
 /**
  * Local-network transport shared by the phone and PC apps.
  * Discovery: a UDP broadcast beacon every 3 s. Link: one TCP connection per pair of devices.
- * Frames: [type:1][length:4][payload]. type 0 = JSON message, type 1 = file chunk ([transfer id:8][bytes]).
+ * Frames: [type:1][length:4][payload]. type 0 = JSON message, type 1 = file chunk ([transfer id:8][bytes]), type 2 = binary audio packet.
  */
 object Lan {
     const val TCP = 47631
@@ -63,6 +64,12 @@ object Lan {
         val d = links[link] ?: return
         pools.getOrPut(link) { Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } } }.execute {
             try { frame(d, 0, o.toString().toByteArray(Charsets.UTF_8)) } catch (_: Exception) { try { d.close() } catch (_: Exception) {} }
+        }
+    }
+    fun sendBin(link: String, data: ByteArray) {
+        val d = links[link] ?: return
+        pools.getOrPut(link) { Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } } }.execute {
+            try { frame(d, 2, data) } catch (_: Exception) { try { d.close() } catch (_: Exception) {} }
         }
     }
     /** Blocking; call from a background thread. */
@@ -175,6 +182,7 @@ object Lan {
                         host.runMain { host.lanJson(cur, o) }
                     }
                 } else if (type == 1 && link != null && len > 8) chunk(buf)
+                else if (type == 2 && link != null) { val l2 = link; host.runMain { host.lanBin(l2, buf) } }
             }
         } catch (_: Exception) {
         } finally {

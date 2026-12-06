@@ -83,6 +83,9 @@ object Net : LanHost {
             received.addAll(o.getJSONArray("received").objs())
             o.optJSONArray("gfiles")?.objs()?.let { gfiles.addAll(it) }
             o.optJSONArray("qr")?.objs()?.forEach { qrShares[it.getString("fid")] = it }
+            fun strs(k: String) = o.optJSONArray(k)?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+            autoAccept.addAll(strs("auto")); declined.addAll(strs("declined")); histShared.addAll(strs("hshared"))
+            o.optJSONObject("hstate")?.let { hs -> hs.keys().forEach { histState[it] = hs.getString(it) } }
         } catch (_: Exception) {}
     }
     private fun save() { try {
@@ -91,6 +94,7 @@ object Net : LanHost {
             .put("posts", JSONArray(posts.values.toList())).put("msgs", JSONArray(msgs.values.toList()))
             .put("history", JSONArray(history.values.toList())).put("incoming", JSONArray(incoming))
             .put("received", JSONArray(received)).put("gfiles", JSONArray(gfiles)).put("qr", JSONArray(qrShares.values.toList()))
+            .put("auto", JSONArray(autoAccept.toList())).put("declined", JSONArray(declined.toList())).put("hshared", JSONArray(histShared.toList())).put("hstate", JSONObject(histState as Map<*, *>))
             .put("friends", JSONArray(friends.map { JSONObject().put("id", it.key).put("name", it.value) })).toString())
     } catch (_: Exception) {} }
     private fun touch() { ver++; save() }
@@ -98,6 +102,7 @@ object Net : LanHost {
     /** Change display name; the unique id stays the same so friends still recognise you. */
     fun rename(n: String) {
         myName = n; touch()
+        joined.toList().forEach { gid -> groups[gid]?.let { g -> setMember(g, true); bcast(w("g", g)) } }   // show the new name in my groups
         if (started) { cc.stopAdvertising(); startAdv() }
     }
     fun addFriend(id: String, name: String) { friends[id] = name; log("Added friend $name"); touch() }
@@ -129,16 +134,18 @@ object Net : LanHost {
     } }
     private fun startAdv() {
         cc.startAdvertising("$myId|$myName", SID, connLife, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
-            .addOnSuccessListener { advOk = true; status = "Searching for people nearby"; ver++ }
-            .addOnFailureListener { if (already(it, ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING)) advOk = true else { advOk = false; status = "Can't be found: ${it.message}"; ver++ } }
+            .addOnSuccessListener { advOk = true; status = "Searching for people nearby"; NLog.add("Bluetooth: advertising started"); ver++ }
+            .addOnFailureListener { if (already(it, ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING)) advOk = true else { advOk = false; status = "Can't be found: ${it.message}"; NLog.add("Bluetooth: advertising FAILED: ${it.message}"); ver++ } }
     }
     private fun startDisc() {
         cc.startDiscovery(SID, discCb, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
-            .addOnFailureListener { if (!already(it, ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING)) { status = "Can't search: ${it.message}"; ver++ } }
+            .addOnSuccessListener { NLog.add("Bluetooth: searching started") }
+            .addOnFailureListener { if (!already(it, ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING)) { status = "Can't search: ${it.message}"; NLog.add("Bluetooth: search FAILED: ${it.message}"); ver++ } }
     }
     private val discCb = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, i: DiscoveredEndpointInfo) {
             val rid = i.endpointName.substringBefore('|'); seen[id] = i.endpointName; ver++
+            NLog.add("Bluetooth: found ${i.endpointName}")
             if (rid == myId) return
             // lower id connects at once; the other side waits and only connects if that did not happen
             h.postDelayed({ if (seen.containsKey(id) && peerEp(rid) == null && !pendingConn.containsKey(id)) request(id) }, if (myId < rid) 0L else 8000L)
@@ -146,16 +153,23 @@ object Net : LanHost {
         override fun onEndpointLost(id: String) { seen.remove(id); ver++ }
     }
     private fun request(id: String) {
-        cc.requestConnection("$myId|$myName", id, connLife).addOnFailureListener { status = "Connect failed: ${it.message}"; ver++ }
+        NLog.add("Bluetooth: connecting to ${seen[id]}")
+        cc.requestConnection("$myId|$myName", id, connLife).addOnFailureListener { status = "Connect failed: ${it.message}"; NLog.add("Bluetooth: connect request FAILED: ${it.message}"); ver++; retry(id) }
+    }
+    private fun retry(id: String) {      // try again a bit later while the device is still around
+        h.postDelayed({
+            val n = seen[id] ?: return@postDelayed
+            if (peerEp(n.substringBefore('|')) == null && !pendingConn.containsKey(id)) request(id)
+        }, 6000)
     }
     private val connLife = object : ConnectionLifecycleCallback() {
-        override fun onConnectionInitiated(id: String, i: ConnectionInfo) { pendingConn[id] = i.endpointName; cc.acceptConnection(id, payCb) }
+        override fun onConnectionInitiated(id: String, i: ConnectionInfo) { pendingConn[id] = i.endpointName; NLog.add("Bluetooth: connection started with ${i.endpointName}"); cc.acceptConnection(id, payCb) }
         override fun onConnectionResult(id: String, r: ConnectionResolution) {
             val nm = pendingConn.remove(id)
-            if (r.status.isSuccess) { peers[id] = nm ?: "?|?"; status = "Connected to ${peers.size} device(s)"; onConnected(id); touch() }
-            else { status = "Connection failed (${r.status.statusCode})"; ver++ }
+            if (r.status.isSuccess) { NLog.add("Bluetooth: connected to $nm"); peers[id] = nm ?: "?|?"; status = "Connected to ${peers.size} device(s)"; onConnected(id); touch() }
+            else { status = "Connection failed (${r.status.statusCode})"; NLog.add("Bluetooth: connection failed, code ${r.status.statusCode}"); ver++; retry(id) }
         }
-        override fun onDisconnected(id: String) { peers.remove(id); pendingConn.remove(id); touch() }
+        override fun onDisconnected(id: String) { NLog.add("Bluetooth: disconnected ${peers[id]}"); peers.remove(id); pendingConn.remove(id); touch() }
     }
     fun peerEp(deviceId: String) = peers.entries.firstOrNull { it.value.startsWith("$deviceId|") }?.key
     fun near(deviceId: String) = deviceId == myId || peerEp(deviceId) != null
@@ -239,7 +253,15 @@ object Net : LanHost {
                     g.isNotEmpty() -> g in joined && !haveFid(fid)
                     else -> fid in wanted && !haveFid(fid)
                 }
-                if (ok) { offers[fid] = o; send(from, JSONObject().put("k", "fa").put("fid", fid)) }
+                if (ok) {
+                    if (g.isNotEmpty() && kind == "f" && g !in autoAccept && fid !in wanted) {          // ask first
+                        if (fid !in declined) {
+                            val fresh = !pendingOffers.containsKey(fid); pendingOffers[fid] = o.put("from", from)
+                            if (fresh) notify("File offered", "${o.optString("byName")} wants to share \"${o.optString("name")}\" in ${groups[g]?.optString("name")}")
+                            touch()
+                        }
+                    } else { offers[fid] = o; send(from, JSONObject().put("k", "fa").put("fid", fid)) }
+                }
             }
             "fa" -> sendFileTo(from, o.getString("fid"))
             "fp" -> {
@@ -249,29 +271,12 @@ object Net : LanHost {
             }
             "fe" -> finishLan(o.getLong("pid"))
             "ap", "as", "an", "aa", "ago", "astop", "at1", "at2" -> handleAudio(from, o)
+            "ghr", "ghm" -> handleGroupHistory(from, o)
             "fr" -> { val fid = o.getString("fid"); if (qrShares.containsKey(fid)) fileFor(fid)?.let { offer(from, fid, "f", "", nameOf(fid), it.length()) } }
         }
     }
 
     // ---------- groups ----------
-    private fun mergeGroup(d: JSONObject): Boolean {
-        val id = d.getString("id"); val ex = groups[id]
-        if (ex == null) { groups[id] = d; touch(); return true }
-        val before = ex.toString(); val m = ex.getJSONObject("members"); val dm = d.getJSONObject("members")
-        dm.keys().forEach { if (!m.has(it)) m.put(it, dm.get(it)) }
-        if (d.getLong("since") < ex.getLong("since")) { ex.put("since", d.getLong("since")); ex.put("by", d.getString("by")) }
-        val ch = ex.toString() != before; if (ch) touch(); return ch
-    }
-    fun createGroup(name: String, parent: String?, type: String = "") {
-        val id = UUID.randomUUID().toString().take(8)
-        val g = JSONObject().put("id", id).put("name", name).put("parent", parent ?: "").put("type", type).put("since", System.currentTimeMillis())
-            .put("by", myId).put("members", JSONObject().put(myId, myName))
-        groups[id] = g; joined.add(id); log("Created ${if (type == "audio") "audio room" else if (parent == null) "group" else "subgroup"} \"$name\""); bcast(w("g", g)); touch()
-    }
-    fun join(id: String) {
-        val g = groups[id] ?: return; g.getJSONObject("members").put(myId, myName); joined.add(id)
-        log("Joined \"${g.getString("name")}\""); bcast(w("g", g)); touch()
-    }
     fun members(gid: String): Map<String, String> {
         val m = groups[gid]?.getJSONObject("members") ?: return emptyMap()
         return m.keys().asSequence().associateWith { m.getString(it) }
@@ -510,6 +515,106 @@ object Net : LanHost {
         }
         if (ch) touch()
     }
+    // ---------- groups: membership that supports leaving ----------
+    // "ms" maps device -> {name, on, t}; the newest change wins when copies of the group merge. "members" is derived from it for the UI.
+    private fun ensureMs(g: JSONObject): JSONObject {
+        g.optJSONObject("ms")?.let { return it }
+        val ms = JSONObject(); val m = g.optJSONObject("members") ?: JSONObject()
+        m.keys().forEach { ms.put(it, JSONObject().put("n", m.getString(it)).put("on", true).put("t", 0L)) }
+        g.put("ms", ms); return ms
+    }
+    private fun rebuildMembers(g: JSONObject) {
+        val ms = ensureMs(g); val m = JSONObject()
+        ms.keys().forEach { val e = ms.getJSONObject(it); if (e.optBoolean("on")) m.put(it, e.optString("n")) }
+        g.put("members", m)
+    }
+    private fun setMember(g: JSONObject, on: Boolean) {
+        ensureMs(g).put(myId, JSONObject().put("n", myName).put("on", on).put("t", System.currentTimeMillis())); rebuildMembers(g)
+    }
+    private fun mergeGroup(d: JSONObject): Boolean {
+        val id = d.getString("id"); val ex = groups[id]
+        if (ex == null) { ensureMs(d); rebuildMembers(d); groups[id] = d; touch(); return true }
+        val before = ex.toString(); val a = ensureMs(ex); val b = ensureMs(d)
+        b.keys().forEach { u -> val e = b.getJSONObject(u); val cur = a.optJSONObject(u); if (cur == null || e.optLong("t") > cur.optLong("t")) a.put(u, e) }
+        if (d.getLong("since") < ex.getLong("since")) { ex.put("since", d.getLong("since")); ex.put("by", d.getString("by")) }
+        rebuildMembers(ex)
+        val ch = ex.toString() != before; if (ch) touch(); return ch
+    }
+    fun createGroup(name: String, parent: String?, type: String = "") {
+        val id = UUID.randomUUID().toString().take(8)
+        val g = JSONObject().put("id", id).put("name", name).put("parent", parent ?: "").put("type", type).put("since", System.currentTimeMillis()).put("by", myId)
+        setMember(g, true)
+        groups[id] = g; joined.add(id); log("Created ${if (type == "audio") "audio room" else if (parent == null) "group" else "subgroup"} \"$name\""); bcast(w("g", g)); touch()
+    }
+    fun join(id: String) {
+        val g = groups[id] ?: return; setMember(g, true); joined.add(id)
+        log("Joined \"${g.getString("name")}\""); bcast(w("g", g)); touch()
+    }
+    /** Leaves the group (and its subgroups). The others see you disappear from the member list. */
+    fun leaveGroup(id: String) {
+        val g = groups[id] ?: return
+        groups.values.filter { it.optString("parent") == id && it.getString("id") in joined }.map { it.getString("id") }.forEach { leaveGroup(it) }
+        setMember(g, false); joined.remove(id); autoAccept.remove(id)
+        pendingOffers.entries.removeAll { it.value.optString("g") == id }
+        log("Left \"${g.getString("name")}\""); bcast(w("g", g)); touch()
+    }
+
+    // ---------- group settings: accepting files, sharing the group's history ----------
+    val autoAccept = mutableSetOf<String>()
+    private val declined = mutableSetOf<String>()
+    val pendingOffers = LinkedHashMap<String, JSONObject>()        // files offered in groups, waiting for Accept / Decline
+    private val histShared = mutableSetOf<String>()                // history packages I announced
+    val histState = HashMap<String, String>()                      // history id -> "receiving" | "done"
+    private val histSeqs = HashMap<String, MutableSet<Int>>()
+
+    fun setAutoAccept(gid: String, on: Boolean) {
+        if (on) { autoAccept.add(gid); pendingOffers.values.filter { it.optString("g") == gid }.map { it.getString("fid") }.forEach { acceptOffer(it) } }
+        else autoAccept.remove(gid)
+        touch()
+    }
+    fun acceptOffer(fid: String) {
+        val o = pendingOffers.remove(fid) ?: return
+        wanted.add(fid); val from = o.optString("from")
+        if (peers.containsKey(from)) { offers[fid] = o; send(from, JSONObject().put("k", "fa").put("fid", fid)) }   // otherwise it is accepted when offered again
+        touch()
+    }
+    fun declineOffer(fid: String) { pendingOffers.remove(fid); declined.add(fid); touch() }
+
+    /** Announces my copy of the group's chat history in the group. Members who accept receive what I have. */
+    fun shareGroupHistory(gid: String): String {
+        val count = msgs.values.count { it.optString("g") == gid && it.optString("type") != "hist" }
+        if (count == 0) return "This group has no messages to share yet"
+        val hid = newFid(); histShared.add(hid)
+        val m = JSONObject().put("id", UUID.randomUUID().toString()).put("g", gid).put("from", myId).put("fromName", myName).put("type", "hist")
+            .put("hid", hid).put("count", count).put("text", "shared the group's history ($count messages)").put("t", System.currentTimeMillis())
+        msgs[m.getString("id")] = m; bcast(w("m", m)); log("Shared the history of \"${groups[gid]?.optString("name")}\""); touch()
+        return "Shared. Members can accept it from the group chat"
+    }
+    fun acceptGroupHistory(hid: String) {
+        val m = msgs.values.firstOrNull { it.optString("hid") == hid } ?: return
+        histState[hid] = "receiving"
+        flood(JSONObject().put("k", "ghr").put("hid", hid).put("g", m.getString("g")).put("to", m.getString("from")).put("from", myId)); touch()
+    }
+    private fun handleGroupHistory(from: String, o: JSONObject) {
+        if (!once(o)) return
+        val to = o.getString("to"); val hid = o.getString("hid"); val gid = o.getString("g")
+        if (to != myId) { bcast(o, from); return }                    // not for me: pass it on
+        if (o.getString("k") == "ghr") {                               // a member accepted: send them what I have, in batches
+            if (hid !in histShared) return
+            val all = msgs.values.filter { it.optString("g") == gid && it.optString("type") != "hist" }.sortedBy { it.getLong("t") }.takeLast(3000)
+            val batches = ArrayList<JSONArray>(); var cur = JSONArray(); var size = 0
+            for (m in all) { val sz = m.toString().length; if (size + sz > 20_000 && cur.length() > 0) { batches.add(cur); cur = JSONArray(); size = 0 }; cur.put(m); size += sz }
+            batches.add(cur)
+            val req = o.getString("from")
+            batches.forEachIndexed { i, arr -> postLater(i * 150L + 10) { flood(JSONObject().put("k", "ghm").put("to", req).put("hid", hid).put("g", gid).put("seq", i).put("total", batches.size).put("msgs", arr)) } }
+        } else {                                                       // a batch of the history for me
+            if (gid in joined) o.getJSONArray("msgs").objs().forEach { if (!msgs.containsKey(it.getString("id"))) msgs[it.getString("id")] = it }
+            val s = histSeqs.getOrPut(hid) { mutableSetOf() }; s.add(o.getInt("seq"))
+            if (s.size >= o.getInt("total")) { histState[hid] = "done"; log("Received a group history"); notify("History received", "Added to \"${groups[gid]?.optString("name")}\"") }
+            touch()
+        }
+    }
+
     // ---------- synchronized audio rooms (progressive streaming) ----------
     // The starter converts the audio to small ADPCM blocks and streams them in packets. The first part (10% or 1 MB, whichever is less)
     // goes out first; every device confirms it; then the starter sets a start time >= 16 s away and floods it. The rest of the audio keeps

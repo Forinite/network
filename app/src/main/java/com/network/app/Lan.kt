@@ -45,6 +45,7 @@ object Lan {
     @Volatile var scans = 0
     @Volatile var lastError = ""
     private val linkIp = ConcurrentHashMap<String, String>()
+    private val heard = ConcurrentHashMap.newKeySet<String>()
     fun diag() = "TCP ${if (listening) "ready" else "NOT listening"} · UDP ${if (udpOk) "ready" else "NOT listening"} · " +
         "beacons heard: $beacons${if (lastBeacon.isNotEmpty()) " (last from $lastBeacon)" else ""} · scans: $scans · links: ${links.size}" +
         if (lastError.isNotEmpty()) " · $lastError" else ""
@@ -82,7 +83,7 @@ object Lan {
 
     private fun serve() {
         val ss = ServerSocket()
-        try { ss.reuseAddress = true; ss.bind(InetSocketAddress(TCP)); listening = true } catch (e: Exception) { lastError = "port $TCP busy: ${e.message}"; return }
+        try { ss.reuseAddress = true; ss.bind(InetSocketAddress(TCP)); listening = true; NLog.add("Wi-Fi: listening on TCP $TCP") } catch (e: Exception) { lastError = "port $TCP busy: ${e.message}"; NLog.add("Wi-Fi: " + lastError); return }
         while (true) { val s = ss.accept(); bg { session(s) } }
     }
 
@@ -104,7 +105,7 @@ object Lan {
 
     private fun listen() {
         val sock = DatagramSocket(null)
-        try { sock.reuseAddress = true; sock.bind(InetSocketAddress(UDP)); udpOk = true } catch (e: Exception) { lastError = "UDP $UDP busy: ${e.message}"; return }
+        try { sock.reuseAddress = true; sock.bind(InetSocketAddress(UDP)); udpOk = true; NLog.add("Wi-Fi: listening for announcements on UDP $UDP") } catch (e: Exception) { lastError = "UDP $UDP busy: ${e.message}"; NLog.add("Wi-Fi: " + lastError); return }
         val buf = ByteArray(2048)
         while (true) {
             val p = DatagramPacket(buf, buf.size); sock.receive(p)
@@ -113,7 +114,7 @@ object Lan {
                 if (o.optString("app") != "networkapp") continue
                 val rid = o.getString("id"); if (rid == host.myId) continue
                 val ip = p.address.hostAddress ?: continue
-                beacons++; lastBeacon = ip
+                beacons++; lastBeacon = ip; if (heard.add(rid)) NLog.add("Wi-Fi: heard ${o.optString("name")} at $ip")
                 if (links.containsKey("lan:$rid") || !dialing.add(rid)) continue
                 val port = o.optInt("port", TCP)
                 bg {
@@ -153,7 +154,7 @@ object Lan {
         for (pre in prefixes.take(4)) for (i in 1..254) {
             val ip = pre + i
             if (ip in mine || ip in taken) continue
-            pool.execute { try { val s = Socket(); s.connect(InetSocketAddress(ip, TCP), 400); bg { session(s) } } catch (_: Exception) {} }
+            pool.execute { try { val s = Socket(); s.connect(InetSocketAddress(ip, TCP), 400); NLog.add("Wi-Fi: scan reached $ip"); bg { session(s) } } catch (_: Exception) {} }
         }
         pool.shutdown(); pool.awaitTermination(40, TimeUnit.SECONDS)
     }
@@ -176,7 +177,7 @@ object Lan {
                         if (o.optString("k") != "hi") break
                         val id = o.getString("id"); val nm = o.optString("name"); val l = "lan:$id"
                         if (id == host.myId || links.putIfAbsent(l, dout) != null) break
-                        link = l; s.soTimeout = 0; linkIp[l] = s.inetAddress?.hostAddress ?: ""; host.runMain { host.lanUp(l, "$id|$nm") }
+                        link = l; NLog.add("Wi-Fi: linked with $nm ($id)"); s.soTimeout = 0; linkIp[l] = s.inetAddress?.hostAddress ?: ""; host.runMain { host.lanUp(l, "$id|$nm") }
                     } else {
                         if (o.optString("k") == "fe") closeRx(o.getLong("pid"))
                         host.runMain { host.lanJson(cur, o) }
@@ -186,7 +187,7 @@ object Lan {
             }
         } catch (_: Exception) {
         } finally {
-            link?.let { l -> links.remove(l); linkIp.remove(l); pools.remove(l)?.shutdown(); host.runMain { host.lanDown(l) } }
+            link?.let { l -> NLog.add("Wi-Fi: link closed $l"); links.remove(l); linkIp.remove(l); pools.remove(l)?.shutdown(); host.runMain { host.lanDown(l) } }
             try { s.close() } catch (_: Exception) {}
         }
     }

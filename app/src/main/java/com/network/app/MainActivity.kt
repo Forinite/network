@@ -53,6 +53,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import android.widget.VideoView
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.delay
@@ -212,6 +217,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
         val _lv = Net.ver
         items(list, key = { it.getString("id") }) { m ->
             rv()
+            if (m.optString("type") == "hist") { HistCard(m); return@items }
             val mine = m.getString("from") == Net.myId
             Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
                 Surface(shape = RoundedCornerShape(18.dp, 18.dp, if (mine) 4.dp else 18.dp, if (mine) 18.dp else 4.dp),
@@ -382,19 +388,22 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     val g = Net.groups[gid] ?: return
     val isSub = g.getString("parent").isNotEmpty()
     val mem = Net.members(gid)
+    val pend = Net.pendingOffers.values.count { it.optString("g") == gid }
     Column(Modifier.fillMaxSize()) {
         Header(g.getString("name"), "${mem.size} members · ${mem.keys.count { it != Net.myId && Net.near(it) }} nearby", back)
-        TabRow(t, containerColor = Color.Transparent) { listOf("Chat", "Files", "Members").forEachIndexed { i, s -> Tab(t == i, { t = i }, text = { Text(s) }) } }
+        TabRow(t, containerColor = Color.Transparent) { listOf("Chat", "Files", "Members", "Settings").forEachIndexed { i, s -> Tab(t == i, { t = i }, text = { Text(if (i == 1 && pend > 0) "$s ($pend)" else s) }) } }
         when (t) {
             0 -> { ChatList(Net.groupThread(gid), Modifier.weight(1f), true); InputBar("Message the group") { Net.sendGroupMsg(gid, it) } }
             1 -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
         val _lv = Net.ver
                 item { FilledTonalButton({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth()) { Icon(Icons.Filled.AttachFile, null); Spacer(Modifier.width(8.dp)); Text("Share a file with this group") } }
+                items(Net.pendingOffers.values.filter { it.optString("g") == gid }.toList()) { OfferRow(it) }
                 item { Transfers() }
                 val files = Net.gfiles.filter { it.getString("g") == gid }
                 if (files.isEmpty()) item { Empty(Icons.Filled.FolderOpen, "No files yet", "Files shared in this group show up here. Members who are away get them when they come in range.") }
                 items(files) { FileRow(it) }
             }
+            3 -> GroupSettings(gid, back)
             else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
         val _lv = Net.ver
                 items(mem.entries.toList()) { (id, n) ->
@@ -602,7 +611,7 @@ fun openFile(ctx: Context, path: String) {
 // ---------------------------------------------------------------- me
 @Composable fun MeTab() {
     val v = Net.ver; val ctx = LocalContext.current; val cs = MaterialTheme.colorScheme
-    var qrImg by remember { mutableStateOf<ImageBitmap?>(null) }; var rn by remember { mutableStateOf(false) }; var ipDlg by remember { mutableStateOf(false) }; var del by remember { mutableStateOf(false) }
+    var qrImg by remember { mutableStateOf<ImageBitmap?>(null) }; var rn by remember { mutableStateOf(false) }; var ipDlg by remember { mutableStateOf(false) }; var logDlg by remember { mutableStateOf(false) }; var del by remember { mutableStateOf(false) }
     val share = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.shareWithNetwork(u) { s -> if (s.isEmpty()) Toast.makeText(ctx, "Couldn't read that file", Toast.LENGTH_SHORT).show() else qrImg = qr(s) } }
     val scan = rememberLauncherForActivityResult(ScanContract()) { r -> r.contents?.let { Toast.makeText(ctx, Net.collect(it), Toast.LENGTH_LONG).show() } }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { u ->
@@ -628,6 +637,7 @@ fun openFile(ctx: Context, path: String) {
             }
             Section("Computers")
             OutlinedButton({ ipDlg = true }, Modifier.fillMaxWidth()) { Icon(Icons.Filled.Computer, null); Spacer(Modifier.width(8.dp)); Text("Connect to a PC by address") }
+            OutlinedButton({ logDlg = true }, Modifier.fillMaxWidth().padding(top = 6.dp)) { Icon(Icons.Filled.BugReport, null); Spacer(Modifier.width(8.dp)); Text("Connection log") }
             Text("PCs on the same Wi-Fi or hotspot connect automatically. Use this if yours doesn't show up.", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
             Text(diag, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = cs.secondary)
             Section("Share files")
@@ -667,6 +677,7 @@ fun openFile(ctx: Context, path: String) {
         if (Net.received.isNotEmpty()) item { Section("Received files") }
         items(Net.received.toList()) { FileRow(it) }
     }
+    if (logDlg) LogDialog { logDlg = false }
     if (ipDlg) Ask("PC address, e.g. 192.168.1.20", { Net.connectIp(it); Toast.makeText(ctx, "Connecting…", Toast.LENGTH_SHORT).show() }, { ipDlg = false })
     if (rn) Ask("New display name", { Net.rename(it) }, { rn = false })
     if (del) AlertDialog(onDismissRequest = { del = false }, title = { Text("Clear history?") }, text = { Text("This removes your activity history from this phone. Save it first if you want a copy.") },
@@ -706,6 +717,7 @@ fun openFile(ctx: Context, path: String) {
     LaunchedEffect(Unit) { while (true) { delay(250); tick++ } }
     var here by remember { mutableStateOf(true) }
     var low by remember { mutableStateOf(false) }
+    var leaveDlg by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.audioStart(gid, u, here, false, low) { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() } }
     val pickVideo = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.audioStart(gid, u, here, true, low) { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() } }
@@ -741,6 +753,13 @@ fun openFile(ctx: Context, path: String) {
             }
             if (cur != null) item { AudioCard(cur, tick) }
             item { Transfers() }
+            item {
+                OutlinedButton({ leaveDlg = true }, Modifier.fillMaxWidth().padding(top = 20.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.error)) {
+                    Icon(Icons.AutoMirrored.Filled.ExitToApp, null); Spacer(Modifier.width(8.dp)); Text("Leave this room")
+                }
+                if (leaveDlg) AlertDialog(onDismissRequest = { leaveDlg = false }, title = { Text("Leave this room?") }, text = { Text("You can join again later.") },
+                    confirmButton = { TextButton({ Net.leaveGroup(gid); leaveDlg = false; back() }) { Text("Leave") } }, dismissButton = { TextButton({ leaveDlg = false }) { Text("Cancel") } })
+            }
         }
     }
 }
@@ -822,4 +841,78 @@ fun openFile(ctx: Context, path: String) {
         }
     }
     DisposableEffect(Unit) { onDispose { view?.stopPlayback() } }
+}
+
+// ---------------------------------------------------------------- group settings, offers, history, log
+@Composable fun HistCard(m: JSONObject) {
+    rv(); val cs = MaterialTheme.colorScheme; val hid = m.getString("hid"); val mine = m.getString("from") == Net.myId; val st = Net.histState[hid]
+    Panel(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.History, null, tint = cs.primary); Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(if (mine) "You shared the group's history" else "${m.optString("fromName")} shared the group's history", fontWeight = FontWeight.SemiBold)
+                Text("${m.optInt("count")} messages · ${ago(m.getLong("t"))}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            }
+            if (!mine) when (st) {
+                "done" -> Text("Received", color = cs.secondary, style = MaterialTheme.typography.labelMedium)
+                "receiving" -> Text("Receiving…", style = MaterialTheme.typography.labelMedium)
+                else -> Button({ Net.acceptGroupHistory(hid) }) { Text("Accept") }
+            }
+        }
+    }
+}
+
+@Composable fun OfferRow(o: JSONObject) {
+    rv(); val cs = MaterialTheme.colorScheme
+    Panel(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Column(Modifier.padding(12.dp)) {
+            Text("${o.optString("byName")} wants to share a file", style = MaterialTheme.typography.labelMedium, color = cs.primary)
+            Text(o.optString("name"), fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(sizeText(o.optLong("size")), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            Row(Modifier.padding(top = 6.dp)) {
+                Button({ Net.acceptOffer(o.getString("fid")) }) { Text("Accept") }; Spacer(Modifier.width(8.dp))
+                OutlinedButton({ Net.declineOffer(o.getString("fid")) }) { Text("Decline") }
+            }
+        }
+    }
+}
+
+@Composable fun GroupSettings(gid: String, back: () -> Unit) {
+    rv(); val ctx = LocalContext.current
+    var leave by remember { mutableStateOf(false) }; val cs = MaterialTheme.colorScheme
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
+        val _lv = Net.ver
+        item {
+            rv()
+            Panel(Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Accept incoming files automatically", fontWeight = FontWeight.SemiBold)
+                        Text("Off: you choose Accept or Decline for every file shared in this group.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    }
+                    Switch(Net.autoAccept.contains(gid), { Net.setAutoAccept(gid, it) })
+                }
+            }
+            Button({ val msg = Net.shareGroupHistory(gid); Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show() }, Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                Icon(Icons.Filled.History, null); Spacer(Modifier.width(8.dp)); Text("Share this group's history")
+            }
+            Text("Members who accept receive the chat history you have for this group, added to their own.", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            OutlinedButton({ leave = true }, Modifier.fillMaxWidth().padding(top = 24.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.error)) {
+                Icon(Icons.AutoMirrored.Filled.ExitToApp, null); Spacer(Modifier.width(8.dp)); Text("Leave group")
+            }
+        }
+    }
+    if (leave) AlertDialog(onDismissRequest = { leave = false }, title = { Text("Leave this group?") },
+        text = { Text("You'll stop receiving its messages and files, and your subgroups here too. You can join again later.") },
+        confirmButton = { TextButton({ Net.leaveGroup(gid); leave = false; back() }) { Text("Leave") } }, dismissButton = { TextButton({ leave = false }) { Text("Cancel") } })
+}
+
+@Composable fun LogDialog(onDismiss: () -> Unit) {
+    val ctx = LocalContext.current; val clip = LocalClipboardManager.current
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { while (true) { delay(1000); tick++ } }
+    val txt = remember(tick) { "Bluetooth ${if (Net.btOn()) "on" else "OFF"} · Wi-Fi ${if (wifiOn(ctx)) "on" else "OFF"} · Location ${if (locOn(ctx)) "on" else "OFF"} · missing permissions: ${missing(ctx).size}\n" +  + Lan.diag() + "\n\n" + NLog.text() }
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("Connection log") },
+        confirmButton = { TextButton(onDismiss) { Text("Close") } }, dismissButton = { TextButton({ clip.setText(AnnotatedString(txt)) }) { Text("Copy") } },
+        text = { Box(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) { Text(txt, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace) } })
 }

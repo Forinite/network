@@ -45,9 +45,6 @@ object Lan {
     @Volatile var scans = 0
     @Volatile var lastError = ""
     private val linkIp = ConcurrentHashMap<String, String>()
-    private val linkVia = ConcurrentHashMap<String, String>()   // link -> "Wi-Fi" | "Bluetooth"
-    fun via(link: String): String = linkVia[link] ?: ""
-    fun linkCount() = links.size
     private val heard = ConcurrentHashMap.newKeySet<String>()
     fun diag() = "TCP ${if (listening) "ready" else "NOT listening"} · UDP ${if (udpOk) "ready" else "NOT listening"} · " +
         "beacons heard: $beacons${if (lastBeacon.isNotEmpty()) " (last from $lastBeacon)" else ""} · scans: $scans · links: ${links.size}" +
@@ -163,25 +160,11 @@ object Lan {
     }
 
     private fun session(s: Socket) {
-        try { s.tcpNoDelay = true; s.keepAlive = true; s.soTimeout = 10_000 } catch (_: Exception) {}   // must say hello within 10 s
-        runLink(s.getInputStream(), s.getOutputStream(), s.inetAddress?.hostAddress ?: "", "Wi-Fi", { s.soTimeout = 0 }) { try { s.close() } catch (_: Exception) {} }
-    }
-
-    /**
-     * Runs the same framed protocol over any byte stream that is not a plain TCP socket (Bluetooth RFCOMM).
-     * Blocks until the link closes, so call it from its own thread. [addr] is only used for logging.
-     */
-    fun attach(inp: InputStream, out: OutputStream, addr: String, via: String, close: () -> Unit) {
-        val hello = java.util.concurrent.atomic.AtomicBoolean(false)
-        Thread { try { Thread.sleep(10_000) } catch (_: Exception) {}; if (!hello.get()) close() }.apply { isDaemon = true; start() }   // no read timeout on these streams
-        runLink(inp, out, addr, via, { hello.set(true) }, close)
-    }
-
-    private fun runLink(inp: InputStream, outp: OutputStream, ip: String, via: String, onHello: () -> Unit, close: () -> Unit) {
         var link: String? = null
         try {
-            val din = DataInputStream(BufferedInputStream(inp, 65536))
-            val dout = DataOutputStream(BufferedOutputStream(outp, 65536))
+            s.tcpNoDelay = true; s.keepAlive = true; s.soTimeout = 10_000   // must say hello within 10 s
+            val din = DataInputStream(BufferedInputStream(s.getInputStream(), 65536))
+            val dout = DataOutputStream(BufferedOutputStream(s.getOutputStream(), 65536))
             frame(dout, 0, JSONObject().put("k", "hi").put("id", host.myId).put("name", host.myName).toString().toByteArray())
             while (true) {
                 val type = din.readUnsignedByte(); val len = din.readInt()
@@ -194,7 +177,7 @@ object Lan {
                         if (o.optString("k") != "hi") break
                         val id = o.getString("id"); val nm = o.optString("name"); val l = "lan:$id"
                         if (id == host.myId || links.putIfAbsent(l, dout) != null) break
-                        link = l; NLog.add("$via: linked with $nm ($id)"); onHello(); linkIp[l] = ip; linkVia[l] = via; host.runMain { host.lanUp(l, "$id|$nm") }
+                        link = l; NLog.add("Wi-Fi: linked with $nm ($id)"); s.soTimeout = 0; linkIp[l] = s.inetAddress?.hostAddress ?: ""; host.runMain { host.lanUp(l, "$id|$nm") }
                     } else {
                         if (o.optString("k") == "fe") closeRx(o.getLong("pid"))
                         host.runMain { host.lanJson(cur, o) }
@@ -204,8 +187,8 @@ object Lan {
             }
         } catch (_: Exception) {
         } finally {
-            link?.let { l -> NLog.add("$via: link closed $l"); links.remove(l); linkIp.remove(l); linkVia.remove(l); pools.remove(l)?.shutdown(); host.runMain { host.lanDown(l) } }
-            close()
+            link?.let { l -> NLog.add("Wi-Fi: link closed $l"); links.remove(l); linkIp.remove(l); pools.remove(l)?.shutdown(); host.runMain { host.lanDown(l) } }
+            try { s.close() } catch (_: Exception) {}
         }
     }
 

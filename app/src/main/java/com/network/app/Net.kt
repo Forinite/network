@@ -97,7 +97,7 @@ object Net : LanHost {
             .put("auto", JSONArray(autoAccept.toList())).put("declined", JSONArray(declined.toList())).put("hshared", JSONArray(histShared.toList())).put("hstate", JSONObject(histState as Map<*, *>))
             .put("friends", JSONArray(friends.map { JSONObject().put("id", it.key).put("name", it.value) })).toString())
     } catch (_: Exception) {} }
-    private fun touch() { ver++; save(); ShareTargets.refresh() }
+    private fun touch() { ver++; save() }
     fun setName(n: String) { myName = n; touch() }
     /** Change display name; the unique id stays the same so friends still recognise you. */
     fun rename(n: String) {
@@ -119,7 +119,6 @@ object Net : LanHost {
     fun start() {
         if (started || myName.isBlank()) return; started = true
         Lan.start(this)   // Wi-Fi / hotspot link, also used to talk to the PC app
-        Bt.start(app)     // Bluetooth link: reaches phones and PCs that are not on the same Wi-Fi
         startAudioLoops()
         startAdv(); startDisc(); h.postDelayed(tick, 30000)
     }

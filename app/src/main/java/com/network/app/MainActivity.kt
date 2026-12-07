@@ -77,8 +77,10 @@ import java.util.*
 class MainActivity : ComponentActivity() {
     override fun onCreate(s: Bundle?) {
         super.onCreate(s); enableEdgeToEdge(); Net.init(this)
+        if (s == null) Incoming.handle(this, intent)      // started from another app's Share / Open with
         setContent { NetTheme { Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { App() } } }
     }
+    override fun onNewIntent(i: Intent) { super.onNewIntent(i); setIntent(i); Incoming.handle(this, i) }
 }
 
 // ---------------------------------------------------------------- theme
@@ -246,6 +248,9 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     var dm by remember { mutableStateOf<String?>(null) }
     BackHandler(group != null || dm != null) { if (dm != null) dm = null else group = null }
     if (name.isBlank()) { NameScreen { Net.setName(it); name = it }; return }
+    LaunchedEffect(Incoming.goGroup) { Incoming.goGroup?.let { group = it; dm = null; Incoming.goGroup = null } }
+    Incoming.share?.let { sh -> ShareScreen(sh, { group = it; dm = null; Incoming.share = null }) { Incoming.share = null }; return }
+    Incoming.open?.let { op -> OpenAudioScreen(op, { group = it; dm = null; Incoming.open = null }) { Incoming.open = null }; return }
     val g = group; val d = dm; val v = Net.ver
     Scaffold(containerColor = MaterialTheme.colorScheme.background, bottomBar = {
         if (g == null && d == null) NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
@@ -621,6 +626,7 @@ fun openFile(ctx: Context, path: String) {
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) { while (true) { delay(2000); tick++ } }
     val diag = remember(tick) { Lan.diag() }
+    val vis = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
         val _lv = Net.ver
         item {
@@ -635,6 +641,10 @@ fun openFile(ctx: Context, path: String) {
                     IconButton({ rn = true }) { Icon(Icons.Filled.Edit, "Change name") }
                 }
             }
+            Section("Bluetooth")
+            OutlinedButton({ vis.launch(Bt.discoverableIntent()) }, Modifier.fillMaxWidth()) { Icon(Icons.Filled.Bluetooth, null); Spacer(Modifier.width(8.dp)); Text("Let nearby devices find me (5 min)") }
+            Text("Finds phones and PCs that are not on your Wi-Fi. Devices you have already paired are tried automatically; for new ones, make one of the two visible with this button.", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            Text(Bt.diag(), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = cs.secondary)
             Section("Computers")
             OutlinedButton({ ipDlg = true }, Modifier.fillMaxWidth()) { Icon(Icons.Filled.Computer, null); Spacer(Modifier.width(8.dp)); Text("Connect to a PC by address") }
             OutlinedButton({ logDlg = true }, Modifier.fillMaxWidth().padding(top = 6.dp)) { Icon(Icons.Filled.BugReport, null); Spacer(Modifier.width(8.dp)); Text("Connection log") }
@@ -911,7 +921,7 @@ fun openFile(ctx: Context, path: String) {
     val ctx = LocalContext.current; val clip = LocalClipboardManager.current
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) { while (true) { delay(1000); tick++ } }
-    val txt = remember(tick) { "Bluetooth ${if (Net.btOn()) "on" else "OFF"} · Wi-Fi ${if (wifiOn(ctx)) "on" else "OFF"} · Location ${if (locOn(ctx)) "on" else "OFF"} · missing permissions: ${missing(ctx).size}\n" +  + Lan.diag() + "\n\n" + NLog.text() }
+    val txt = remember(tick) { "Bluetooth ${if (Net.btOn()) "on" else "OFF"} · Wi-Fi ${if (wifiOn(ctx)) "on" else "OFF"} · Location ${if (locOn(ctx)) "on" else "OFF"} · missing permissions: ${missing(ctx).size}\n" + Lan.diag() + "\n" + Bt.diag() + "\n\n" + NLog.text() }
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Connection log") },
         confirmButton = { TextButton(onDismiss) { Text("Close") } }, dismissButton = { TextButton({ clip.setText(AnnotatedString(txt)) }) { Text("Copy") } },
         text = { Box(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) { Text(txt, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace) } })

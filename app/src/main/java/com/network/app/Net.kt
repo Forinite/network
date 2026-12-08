@@ -153,7 +153,7 @@ object Net : LanHost, MeshHost {
         advOk = false; discOk = false; startAdv(); startDisc()
     }
     /** Network came on screen: retry a search that Android blocked while it was in the background. */
-    fun kick() { if (radios && btOn() && (!discOk || !advOk)) restart() }
+    fun kick() { Bt.kick(); if (radios && btOn() && (!discOk || !advOk)) restart() }
     // Watchdog: retries advertising / searching only if they failed, and refreshes the search every 2 minutes so people are re-found.
     // (It used to stop and restart the search every 30 s, which cut off searches that were working.)
     private val tick = object : Runnable { override fun run() {

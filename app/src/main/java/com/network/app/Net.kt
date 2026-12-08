@@ -38,7 +38,7 @@ import java.util.UUID
 fun JSONArray.objs() = (0 until length()).map { getJSONObject(it) }
 private fun w(k: String, d: JSONObject) = JSONObject().put("k", k).put("d", d)
 
-object Net : LanHost {
+object Net : LanHost, MeshHost {
     private const val SID = "com.network.app.v1"
     lateinit var app: Context
     private lateinit var cc: ConnectionsClient
@@ -68,7 +68,7 @@ object Net : LanHost {
     private fun store() = File(app.filesDir, "net.json")
     fun init(c: Context) {
         if (inited) return; inited = true; app = c.applicationContext
-        cc = Nearby.getConnectionsClient(app)
+        cc = Nearby.getConnectionsClient(app); PhoneAudio.app = app
         myId = UUID.randomUUID().toString().take(8)
         try {
             val o = JSONObject(store().readText())
@@ -86,6 +86,7 @@ object Net : LanHost {
             fun strs(k: String) = o.optJSONArray(k)?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
             autoAccept.addAll(strs("auto")); declined.addAll(strs("declined")); histShared.addAll(strs("hshared"))
             o.optJSONObject("hstate")?.let { hs -> hs.keys().forEach { histState[it] = hs.getString(it) } }
+            Mesh.ringIncoming = o.optBoolean("ring", true); WifiDirect.enabled = o.optBoolean("wfd", true)
         } catch (_: Exception) {}
     }
     private fun save() { try {
@@ -95,6 +96,7 @@ object Net : LanHost {
             .put("history", JSONArray(history.values.toList())).put("incoming", JSONArray(incoming))
             .put("received", JSONArray(received)).put("gfiles", JSONArray(gfiles)).put("qr", JSONArray(qrShares.values.toList()))
             .put("auto", JSONArray(autoAccept.toList())).put("declined", JSONArray(declined.toList())).put("hshared", JSONArray(histShared.toList())).put("hstate", JSONObject(histState as Map<*, *>))
+            .put("ring", Mesh.ringIncoming).put("wfd", WifiDirect.enabled)
             .put("friends", JSONArray(friends.map { JSONObject().put("id", it.key).put("name", it.value) })).toString())
     } catch (_: Exception) {} }
     private fun touch() { ver++; save(); ShareTargets.refresh() }
@@ -116,21 +118,49 @@ object Net : LanHost {
     fun btOn() = app.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
     private fun already(e: Exception, code: Int) = (e as? ApiException)?.statusCode == code
 
+    private var radios = false
+    private var discOk = false
+    private var ticks = 0
+    private var hinted = false
+    /** True while a Network screen is visible (Android only allows some radio work while it is, unless the service has the right type). */
+    @Volatile var uiVisible = false
+
+    /**
+     * The Wi-Fi link, the mesh and calls need no runtime permission, so they start straight away: Network works over Wi-Fi alone,
+     * with Bluetooth off or its permissions refused. The Bluetooth / Nearby radios start once their permissions are granted.
+     */
     fun start() {
-        if (started || myName.isBlank()) return; started = true
-        Lan.start(this)   // Wi-Fi / hotspot link, also used to talk to the PC app
+        if (myName.isBlank()) return
+        if (!started) {
+            started = true
+            WifiDirect.holdLocks(app)
+            Lan.start(this)   // Wi-Fi / hotspot link, also used to talk to the PC app
+            Mesh.start(this)  // routes messages and calls through other people's devices
+            startAudioLoops(); h.postDelayed(tick, 30000)
+        }
+        startRadios()
+    }
+    private fun radiosAllowed() = missing(app).none { it != Manifest.permission.POST_NOTIFICATIONS && it != Manifest.permission.WRITE_EXTERNAL_STORAGE }
+    private fun startRadios() {
+        WifiDirect.start(app)                 // only needs the nearby-devices permission; safe to call again
+        if (radios || !radiosAllowed()) return; radios = true
         Bt.start(app)     // Bluetooth link: reaches phones and PCs that are not on the same Wi-Fi
-        startAudioLoops()
-        startAdv(); startDisc(); h.postDelayed(tick, 30000)
+        startAdv(); startDisc()
     }
     fun restart() {
-        if (!started) return
+        if (!started || !radios) return
         try { cc.stopAdvertising(); cc.stopDiscovery() } catch (_: Exception) {}
-        advOk = false; startAdv(); startDisc()
+        advOk = false; discOk = false; startAdv(); startDisc()
     }
-    // Watchdog: retries advertising if it failed and refreshes discovery so people are re-found after disconnects.
+    /** Network came on screen: retry a search that Android blocked while it was in the background. */
+    fun kick() { if (radios && btOn() && (!discOk || !advOk)) restart() }
+    // Watchdog: retries advertising / searching only if they failed, and refreshes the search every 2 minutes so people are re-found.
+    // (It used to stop and restart the search every 30 s, which cut off searches that were working.)
     private val tick = object : Runnable { override fun run() {
-        if (btOn()) { if (!advOk) startAdv(); try { cc.stopDiscovery() } catch (_: Exception) {}; startDisc() }
+        if (radios && btOn()) {
+            if (!advOk) startAdv()
+            if (!discOk || ++ticks % 4 == 0) { try { cc.stopDiscovery() } catch (_: Exception) {}; startDisc() }
+        }
         h.postDelayed(this, 30000)
     } }
     private fun startAdv() {
@@ -140,8 +170,16 @@ object Net : LanHost {
     }
     private fun startDisc() {
         cc.startDiscovery(SID, discCb, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
-            .addOnSuccessListener { NLog.add("Bluetooth: searching started") }
-            .addOnFailureListener { if (!already(it, ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING)) { status = "Can't search: ${it.message}"; NLog.add("Bluetooth: search FAILED: ${it.message}"); ver++ } }
+            .addOnSuccessListener { discOk = true; NLog.add("Bluetooth: searching started") }
+            .addOnFailureListener {
+                if (already(it, ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING)) { discOk = true; return@addOnFailureListener }
+                discOk = false; status = "Can't search: ${it.message}"; NLog.add("Bluetooth: search FAILED: ${it.message}" + if (uiVisible) "" else " (Network is in the background)"); ver++
+                if (it.message?.contains("LOCATION") == true && !hinted) {
+                    hinted = true
+                    NLog.add("Hint: Android is refusing location to Network. Open Network so it can restart the search, and check that Location permission is 'Allow while using' with 'Use precise location' on.")
+                    NetService.refreshTypes(app)
+                }
+            }
     }
     private val discCb = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, i: DiscoveredEndpointInfo) {
@@ -202,7 +240,7 @@ object Net : LanHost {
         override fun onPayloadReceived(ep: String, p: Payload) {
             if (p.type == Payload.Type.BYTES) {
                 val bb = p.asBytes()!!
-                if (bb.isNotEmpty() && bb[0] == 0x41.toByte()) handleBin(ep, bb) else { try { handle(ep, JSONObject(String(bb))) } catch (_: Exception) {} }
+                if (bb.isNotEmpty() && (bb[0] == 0x41.toByte() || bb[0] == 0x56.toByte())) handleBin(ep, bb) else { try { handle(ep, JSONObject(String(bb))) } catch (_: Exception) {} }
             }
             else if (p.type == Payload.Type.FILE) {
                 filePay[p.id] = p
@@ -274,6 +312,7 @@ object Net : LanHost {
             "ap", "as", "an", "aa", "ago", "astop", "at1", "at2" -> handleAudio(from, o)
             "ghr", "ghm" -> handleGroupHistory(from, o)
             "fr" -> { val fid = o.getString("fid"); if (qrShares.containsKey(fid)) fileFor(fid)?.let { offer(from, fid, "f", "", nameOf(fid), it.length()) } }
+            "mp", "mu" -> Mesh.handle(from, o)
         }
     }
 
@@ -363,7 +402,14 @@ object Net : LanHost {
         return (p?.let { File(it) } ?: tmpOut[fid])?.takeIf { it.exists() }
     }
     private fun nameOf(fid: String) = fileFor(fid)?.name?.substringAfter('_') ?: "file"
-    fun qrText(fid: String) = "network://$myId/$fid"
+    /** QR text for a share: every file shared together (same "set") goes in ONE code: network://<owner>/<fid>,<fid>,... */
+    fun qrText(fid: String): String {
+        val set = qrShares[fid]?.optString("set").orEmpty()
+        val fids = if (set.isEmpty()) listOf(fid) else qrShares.values.filter { it.optString("set") == set }.map { it.getString("fid") }
+        return "network://$myId/" + fids.ifEmpty { listOf(fid) }.joinToString(",")
+    }
+    /** Files shared together, as lists of records (for the "Shared with Network" list). */
+    fun qrSets(): List<List<JSONObject>> = qrShares.values.groupBy { it.optString("set").ifEmpty { it.getString("fid") } }.values.toList()
 
     private fun copyIn(uri: Uri, fid: String): File {
         var name = "file"
@@ -411,28 +457,45 @@ object Net : LanHost {
             } catch (_: Exception) { h.post { onDone("Couldn't read that file") } }
         }.start()
     }
-    /** Share with Network: returns the QR text to the callback (empty on failure). Stays valid until stopQr(). */
-    fun shareWithNetwork(uri: Uri, onDone: (String) -> Unit) {
-        val fid = newFid()
+    /**
+     * Share with Network: all the picked files get ONE QR code. Returns its text to the callback (empty if nothing could be read).
+     * Stays valid until stopped.
+     */
+    fun shareWithNetwork(uris: List<Uri>, onDone: (String) -> Unit) {
+        if (uris.isEmpty()) { onDone(""); return }
+        val fids = uris.map { newFid() }; val set = fids.first()
         Thread {
-            try {
-                val f = copyIn(uri, fid)
-                h.post {
-                    qrShares[fid] = JSONObject().put("fid", fid).put("name", f.name.substringAfter('_')).put("path", f.absolutePath)
-                    log("Shared \"${f.name.substringAfter('_')}\" with the Network"); touch(); onDone(qrText(fid))
-                }
-            } catch (_: Exception) { h.post { onDone("") } }
+            val done = ArrayList<Pair<String, File>>()
+            uris.forEachIndexed { i, u -> try { done.add(fids[i] to copyIn(u, fids[i])) } catch (_: Exception) {} }
+            h.post {
+                if (done.isEmpty()) { onDone(""); return@post }
+                done.forEach { (fid, f) -> qrShares[fid] = JSONObject().put("fid", fid).put("name", f.name.substringAfter('_')).put("path", f.absolutePath).put("set", set) }
+                log(if (done.size == 1) "Shared \"${done[0].second.name.substringAfter('_')}\" with the Network" else "Shared ${done.size} files with the Network")
+                touch(); onDone(qrText(done[0].first))
+            }
         }.start()
     }
+    fun shareWithNetwork(uri: Uri, onDone: (String) -> Unit) = shareWithNetwork(listOf(uri), onDone)
     fun stopQr(fid: String) { qrShares.remove(fid)?.let { File(it.getString("path")).delete() }; touch() }
+    /** Stops sharing every file that was shared together with [fid]. */
+    fun stopQrSet(fid: String) {
+        val set = qrShares[fid]?.optString("set").orEmpty()
+        val all = if (set.isEmpty()) listOf(fid) else qrShares.values.filter { it.optString("set") == set }.map { it.getString("fid") }
+        all.forEach { f -> qrShares.remove(f)?.let { File(it.getString("path")).delete() } }; touch()
+    }
     fun collect(qr: String): String {
-        val m = Regex("network://([^/]+)/(.+)").matchEntire(qr) ?: return "Not a Network QR code"
-        val (owner, fid) = m.destructured
-        if (haveFid(fid)) return "You already have this file"
-        wanted.add(fid)
+        val m = Regex("network://([^/\\s]+)/(\\S+)").find(qr.trim()) ?: return "Not a Network QR code"
+        val (owner, list) = m.destructured
+        val fids = list.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val need = fids.filter { !haveFid(it) }
+        if (need.isEmpty()) return if (fids.size == 1) "You already have this file" else "You already have these files"
         val ep = peerEp(owner)
-        return if (ep != null) { send(ep, JSONObject().put("k", "fr").put("fid", fid)); "Requested. Keep both phones close until it finishes" }
-        else { pendingReq.add(owner to fid); "Owner not connected yet. Stay close and it will start automatically" }
+        need.forEach { fid ->
+            wanted.add(fid)
+            if (ep != null) send(ep, JSONObject().put("k", "fr").put("fid", fid)) else if (pendingReq.none { it.first == owner && it.second == fid }) pendingReq.add(owner to fid)
+        }
+        val what = if (need.size == 1) "the file" else "${need.size} files"
+        return if (ep != null) "Requested $what. Keep both devices close until it finishes" else "Owner not connected yet. Stay close: ${if (need.size == 1) "it" else "they"} will start automatically"
     }
 
     private fun finishFile(p: Payload, tries: Int = 0) {
@@ -723,6 +786,7 @@ object Net : LanHost {
 
     /** A packet of audio blocks arrived (from the starter, a relay, or in answer to a request). */
     fun handleBin(from: String, b: ByteArray) {
+        if (b.isNotEmpty() && b[0] == 0x56.toByte()) { Mesh.handleBin(from, b); return }     // call audio
         if (b.size < 11 || b[0] != 0x41.toByte()) return
         val bb = ByteBuffer.wrap(b); bb.get()
         val sid = bb.int; val first = bb.int; val count = bb.short.toInt() and 0xFFFF
@@ -995,6 +1059,21 @@ object Net : LanHost {
         }.start()
     }
     fun clearXfers() { xfers.entries.removeAll { it.value.optString("state") != "active" }; ver++ }
+
+    // ---------- mesh + calls (see Mesh.kt) ----------
+    override fun meshLinks(): Map<String, String> = peers
+    override fun meshSendJson(link: String, o: JSONObject) = send(link, o)
+    override fun meshSendBin(link: String, b: ByteArray) = sendBin(link, b)
+    override fun meshLater(ms: Long, r: () -> Unit) = postLater(ms, r)
+    override fun meshChanged() { ver++ }
+    override fun meshSave() { save() }
+    override fun canAutoAnswer() = PhoneAudio.micAllowed()
+    override fun callAudio(): CallAudio = PhoneAudio
+    override fun callStateChanged(c: Mesh.Call?) {
+        if (c != null && c.state == "ended" && c.reason == "Missed call") { log("Missed call from ${c.peerName}"); notify("Missed call", c.peerName) }
+        if (c != null && c.state == "active" && c.startedAt > 0 && System.currentTimeMillis() - c.startedAt < 1500) log("Call with ${c.peerName}")
+        CallAlerts.update(c)
+    }
 
     // ---------- history ----------
     fun log(text: String) { val id = UUID.randomUUID().toString(); history[id] = JSONObject().put("id", id).put("t", System.currentTimeMillis()).put("text", text); ver++ }

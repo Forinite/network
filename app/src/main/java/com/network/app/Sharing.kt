@@ -66,6 +66,7 @@ object Incoming {
             }
             Intent.ACTION_VIEW -> i.data?.let { open = Open(it) }
             ACTION_OPEN_GROUP -> goGroup = i.getStringExtra("gid")
+            CallAlerts.ACTION -> CallAlerts.handle(i.getStringExtra("op"))
         }
     }
 }
@@ -83,7 +84,7 @@ object ShareTargets {
 
     private fun label(g: org.json.JSONObject): String {
         val par = g.optString("parent"); val pg = if (par.isNotEmpty()) Net.groups[par] else null
-        return (if (pg != null) pg.optString("name") + " › " else "") + g.optString("name") + if (g.optString("type") == "audio") " (audio)" else ""
+        return (if (pg != null) pg.optString("name") + " › " else "") + g.optString("name") + if (g.optString("type") == "audio") " (media)" else ""
     }
     private fun avatar(name: String, audio: Boolean): IconCompat {
         val s = 128; val b = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888); val c = Canvas(b)
@@ -140,11 +141,13 @@ private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LON
     LaunchedEffect(Unit) {
         if (handled) return@LaunchedEffect; handled = true
         if (target != null) { toGroup(target.getString("id")); return@LaunchedEffect }
-        // default target: put the file(s) on the Network and show the QR code to scan
-        sh.uris.forEach { u ->
-            Net.shareWithNetwork(u) { s ->
-                if (s.isEmpty()) toast(ctx, "Couldn't read that file")
-                else { val fid = s.substringAfterLast('/'); codes.add(Triple(fid, Net.qrShares[fid]?.optString("name") ?: "file", qr(s))) }
+        // default target: put the file(s) on the Network and show ONE QR code for all of them
+        Net.shareWithNetwork(sh.uris) { s ->
+            if (s.isEmpty()) toast(ctx, "Couldn't read ${if (sh.uris.size == 1) "that file" else "those files"}")
+            else {
+                val fids = s.substringAfterLast('/').split(',')
+                val label = if (fids.size == 1) Net.qrShares[fids[0]]?.optString("name") ?: "file" else "${fids.size} files: " + fids.joinToString(", ") { Net.qrShares[it]?.optString("name") ?: "file" }
+                codes.add(Triple(fids[0], label, qr(s)))
             }
         }
     }
@@ -157,9 +160,9 @@ private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LON
             items(codes.toList(), key = { it.first }) { (_, name, img) ->
                 Panel(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
                     Column(Modifier.padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(name, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text(name, fontWeight = FontWeight.Bold, maxLines = 2)
                         Image(img, "QR code", Modifier.padding(top = 10.dp).fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)))
-                        Text("Ask the other person to open Network → Me → Scan QR. Keep this app open until they have the file.",
+                        Text("Ask the other person to open Network → Me → Scan QR. One scan gets every file. Keep this app open until they have them.",
                             Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                     }
                 }
@@ -173,11 +176,11 @@ private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LON
                 mine.forEach { g ->
                     val gid = g.getString("id")
                     Panel(Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable {
-                        codes.forEach { Net.stopQr(it.first) }; toGroup(gid)
+                        codes.forEach { Net.stopQrSet(it.first) }; toGroup(gid)
                     }) {
                         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Avatar(g.optString("name"), 36.dp); Spacer(Modifier.width(12.dp))
-                            Text(g.optString("name") + if (g.optString("type") == "audio") " · audio room" else "", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            Text(g.optString("name") + if (g.optString("type") == "audio") " · media group" else "", fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
                 }
@@ -199,9 +202,9 @@ private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LON
         n
     }
     Column(Modifier.fillMaxSize()) {
-        Header("Play in an audio room", fileName, done)
+        Header("Play in a media group", fileName, done)
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
-            if (rooms.isEmpty()) item { Empty(Icons.Filled.MusicNote, "No audio room yet", "Create one, and ask the others to join it. Then open the audio again.") }
+            if (rooms.isEmpty()) item { Empty(Icons.Filled.MusicNote, "No media group yet", "Create one, and ask the others to join it. Then open the audio again.") }
             items(rooms, key = { it.getString("id") }) { g ->
                 val gid = g.getString("id"); val here = Net.presentOthers(gid).size
                 Panel(Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable {
@@ -217,10 +220,10 @@ private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LON
                 }
             }
             item {
-                OutlinedButton({ dlg = true }, Modifier.fillMaxWidth().padding(top = 10.dp)) { Icon(Icons.Filled.Add, null); Spacer(Modifier.width(8.dp)); Text("New audio room") }
+                OutlinedButton({ dlg = true }, Modifier.fillMaxWidth().padding(top = 10.dp)) { Icon(Icons.Filled.Add, null); Spacer(Modifier.width(8.dp)); Text("New media group") }
                 TextButton({ done() }, Modifier.fillMaxWidth()) { Text("Cancel") }
             }
         }
     }
-    if (dlg) Ask("Room name", { Net.createGroup(it, null, "audio") }, { dlg = false })
+    if (dlg) Ask("Media group name", { Net.createGroup(it, null, "audio") }, { dlg = false })
 }

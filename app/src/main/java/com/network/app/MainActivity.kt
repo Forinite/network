@@ -81,6 +81,8 @@ class MainActivity : ComponentActivity() {
         setContent { NetTheme { Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { App() } } }
     }
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); setIntent(i); Incoming.handle(this, i) }
+    override fun onStart() { super.onStart(); Net.uiVisible = true; Net.kick(); NetService.refreshTypes(this) }
+    override fun onStop() { Net.uiVisible = false; super.onStop() }
 }
 
 // ---------------------------------------------------------------- theme
@@ -113,8 +115,9 @@ fun needed(): Array<String> {
 fun missing(c: Context) = needed().filter { ContextCompat.checkSelfPermission(c, it) != PackageManager.PERMISSION_GRANTED }
 fun locOn(c: Context) = LocationManagerCompat.isLocationEnabled(c.getSystemService(LocationManager::class.java))
 fun wifiOn(c: Context) = try { c.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java).isWifiEnabled } catch (_: Exception) { true }
+/** The Wi-Fi link starts even without permissions (so Wi-Fi only works); Bluetooth / Nearby join in once they're allowed (Net.start checks). */
 fun startNet(c: Context) {
-    if (missing(c).any { it != Manifest.permission.POST_NOTIFICATIONS }) return   // never start half-permitted
+    if (Net.myName.isBlank()) return
     try { c.startForegroundService(Intent(c, NetService::class.java)) } catch (_: Exception) {}
     try { Net.start() } catch (_: Exception) {}
 }
@@ -246,20 +249,23 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     var tab by remember { mutableIntStateOf(0) }
     var group by remember { mutableStateOf<String?>(null) }
     var dm by remember { mutableStateOf<String?>(null) }
-    BackHandler(group != null || dm != null) { if (dm != null) dm = null else group = null }
+    var extra by remember { mutableStateOf<String?>(null) }      // which Extras screen is open
+    BackHandler(group != null || dm != null || (tab == 3 && extra != null)) { if (dm != null) dm = null else if (group != null) group = null else extra = null }
     if (name.isBlank()) { NameScreen { Net.setName(it); name = it }; return }
     LaunchedEffect(Incoming.goGroup) { Incoming.goGroup?.let { group = it; dm = null; Incoming.goGroup = null } }
     Incoming.share?.let { sh -> ShareScreen(sh, { group = it; dm = null; Incoming.share = null }) { Incoming.share = null }; return }
     Incoming.open?.let { op -> OpenAudioScreen(op, { group = it; dm = null; Incoming.open = null }) { Incoming.open = null }; return }
     val g = group; val d = dm; val v = Net.ver
+    Mesh.call?.let { CallOverlay(it); return }          // a call takes the whole screen while it rings / runs
     Scaffold(containerColor = MaterialTheme.colorScheme.background, bottomBar = {
         if (g == null && d == null) NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-            val items = listOf("Groups" to Icons.Filled.Groups, "Posts" to Icons.AutoMirrored.Filled.Article, "Friends" to Icons.Filled.People,
-                "Inbox" to Icons.Filled.Mail, "Audio" to Icons.Filled.MusicNote, "Me" to Icons.Filled.Person)
+            // Friends and the Audio tab (now "Media group") moved into Extras
+            val items = listOf("Groups" to Icons.Filled.Groups, "Posts" to Icons.AutoMirrored.Filled.Article,
+                "Inbox" to Icons.Filled.Mail, "Extras" to Icons.Filled.Apps, "Me" to Icons.Filled.Person)
             items.forEachIndexed { i, (t, ic) ->
-                NavigationBarItem(selected = tab == i, onClick = { tab = i }, label = { Text(t) }, icon = {
+                NavigationBarItem(selected = tab == i, onClick = { if (tab == i && i == 3) extra = null; tab = i }, label = { Text(t) }, icon = {
                     rv()
-                    if (i == 3 && Net.incoming.isNotEmpty()) BadgedBox(badge = { Badge { Text("${Net.incoming.size}") } }) { Icon(ic, t) } else Icon(ic, t)
+                    if (i == 2 && Net.incoming.isNotEmpty()) BadgedBox(badge = { Badge { Text("${Net.incoming.size}") } }) { Icon(ic, t) } else Icon(ic, t)
                 })
             }
         }
@@ -272,9 +278,13 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
                     g != null -> if (Net.groups[g]?.optString("type") == "audio") AudioRoom(g) { group = null } else GroupScreen(g, { group = null }) { group = it }
                     tab == 0 -> GroupsTab { group = it }
                     tab == 1 -> PostsTab { dm = it }
-                    tab == 2 -> FriendsTab { dm = it }
-                    tab == 3 -> InboxTab { dm = it }
-                    tab == 4 -> AudioTab { group = it }
+                    tab == 2 -> InboxTab { dm = it }
+                    tab == 3 -> when (extra) {
+                        "media" -> AudioTab({ group = it }) { extra = null }
+                        "calls" -> CallsScreen { extra = null }
+                        "friends" -> FriendsTab({ dm = it }) { extra = null }
+                        else -> ExtrasTab { extra = it }
+                    }
                     else -> MeTab()
                 }
             }
@@ -305,7 +315,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     var later by remember { mutableStateOf(false) }
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
-        val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) { bt = Net.btOn(); loc = locOn(ctx); wifi = wifiOn(ctx); files = rootOk(); if (files) Net.exportPending(); miss = missing(ctx); if (miss.isEmpty()) startNet(ctx) } }
+        val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) { bt = Net.btOn(); loc = locOn(ctx); wifi = wifiOn(ctx); files = rootOk(); if (files) Net.exportPending(); miss = missing(ctx); startNet(ctx); Net.kick() } }
         owner.lifecycle.addObserver(o); onDispose { owner.lifecycle.removeObserver(o) }
     }
     DisposableEffect(Unit) {
@@ -316,12 +326,14 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     val enable = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { bt = Net.btOn() }
     val req = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { miss = missing(ctx); startNet(ctx) }
     Column {
-        if (miss.isNotEmpty()) Banner("Network needs Bluetooth, nearby-devices, location and notification permissions to find people.", "Grant", { req.launch(needed()) },
+        if (miss.isNotEmpty()) Banner("Network works over Wi-Fi now. To also find people over Bluetooth it needs the nearby-devices, location and notification permissions.", "Grant", { req.launch(needed()) },
             "App settings") { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.packageName))) }
         if (!files && !later) Banner("Allow “All files access” so received files are saved to /Networkapp on your phone. Without it they go to Download/Networkapp.", "Allow",
             { ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + ctx.packageName))) }, "Later") { later = true }
-        if (!bt) Banner("Bluetooth is off. Network needs it to find people nearby.", "Turn on", { enable.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) })
-        if (!wifi) Banner("Wi-Fi is off. Nearby connections need Wi-Fi switched on (no internet needed).", "Open Wi-Fi settings", { ctx.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) })
+        if (!bt && wifi) Banner("Bluetooth is off. Network keeps working with people on the same Wi-Fi (or over Wi-Fi Direct). Turn it on to reach everyone else.", "Turn on", { enable.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) })
+        if (!bt && !wifi) Banner("Bluetooth and Wi-Fi are both off, so Network can't reach anyone.", "Turn on Bluetooth", { enable.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) },
+            "Wi-Fi settings") { ctx.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+        if (!wifi && bt) Banner("Wi-Fi is off. Nearby connections are faster with Wi-Fi on (no internet needed).", "Open Wi-Fi settings", { ctx.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) })
         if (!loc) Banner("Location is off. Android needs it on to find nearby devices.", "Open settings", { ctx.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) })
     }
 }
@@ -546,16 +558,17 @@ fun openFile(ctx: Context, path: String) {
     }
 }
 
-@Composable fun FriendsTab(open: (String) -> Unit) {
+@Composable fun FriendsTab(open: (String) -> Unit, back: (() -> Unit)? = null) {
     val v = Net.ver
     val nearby = Net.peers.values.map { it.substringBefore('|') to it.substringAfter('|') }.filter { !Net.friends.containsKey(it.first) }
     Column(Modifier.fillMaxSize()) {
-        Header("Friends", "${Net.friends.keys.count { Net.near(it) }} in range") { NearbyChip(); Spacer(Modifier.width(8.dp)) }
+        Header("Friends", "${Net.friends.keys.count { Net.near(it) }} in range", back) { NearbyChip(); Spacer(Modifier.width(8.dp)) }
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp)) {
         val _lv = Net.ver
             if (Net.friends.isEmpty()) item { Empty(Icons.Filled.People, "No friends yet", "Add people from the list below, a group or a post. You'll get a notification when they're in range.") }
             items(Net.friends.entries.toList()) { (id, n) ->
-                PersonRow(id, n, if (Net.near(id)) "In range" else "Away", { open(id) }) {
+                PersonRow(id, n, if (Net.near(id)) "In range" else if (Mesh.canReach(id)) "Reachable through others" else "Away", { open(id) }) {
+                    CallButton(id, n)
                     IconButton({ open(id) }) { Icon(Icons.AutoMirrored.Filled.Send, "Message") }
                     IconButton({ Net.removeFriend(id) }) { Icon(Icons.Filled.Close, "Remove") }
                 }
@@ -601,7 +614,7 @@ fun openFile(ctx: Context, path: String) {
 @Composable fun DmScreen(uid: String, back: () -> Unit) {
     val v = Net.ver; val near = Net.near(uid); val n = Net.knownUsers()[uid] ?: "Unknown"
     Column(Modifier.fillMaxSize()) {
-        Header(n, if (near) "Nearby" else "Away", back) { Avatar(n, 38.dp, near); Spacer(Modifier.width(8.dp)) }
+        Header(n, if (near) "Nearby" else if (Mesh.canReach(uid)) "Reachable through others" else "Away", back) { CallButton(uid, n); Avatar(n, 38.dp, near); Spacer(Modifier.width(8.dp)) }
         if (!near) Surface(Modifier.fillMaxWidth().padding(horizontal = 12.dp), shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.secondaryContainer) {
             Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.Schedule, null, tint = MaterialTheme.colorScheme.onSecondaryContainer); Spacer(Modifier.width(8.dp))
@@ -616,8 +629,9 @@ fun openFile(ctx: Context, path: String) {
 // ---------------------------------------------------------------- me
 @Composable fun MeTab() {
     val v = Net.ver; val ctx = LocalContext.current; val cs = MaterialTheme.colorScheme
-    var qrImg by remember { mutableStateOf<ImageBitmap?>(null) }; var rn by remember { mutableStateOf(false) }; var ipDlg by remember { mutableStateOf(false) }; var logDlg by remember { mutableStateOf(false) }; var del by remember { mutableStateOf(false) }
-    val share = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) Net.shareWithNetwork(u) { s -> if (s.isEmpty()) Toast.makeText(ctx, "Couldn't read that file", Toast.LENGTH_SHORT).show() else qrImg = qr(s) } }
+    var qrImg by remember { mutableStateOf<ImageBitmap?>(null) }; var qrCount by remember { mutableIntStateOf(1) }; var rn by remember { mutableStateOf(false) }; var ipDlg by remember { mutableStateOf(false) }; var logDlg by remember { mutableStateOf(false) }; var del by remember { mutableStateOf(false) }
+    // pick one or several files: they all go in ONE QR code
+    val share = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us -> if (us.isNotEmpty()) Net.shareWithNetwork(us) { s -> if (s.isEmpty()) Toast.makeText(ctx, "Couldn't read those files", Toast.LENGTH_SHORT).show() else { qrImg = qr(s); qrCount = s.substringAfterLast('/').split(',').size } } }
     val scan = rememberLauncherForActivityResult(ScanContract()) { r -> r.contents?.let { Toast.makeText(ctx, Net.collect(it), Toast.LENGTH_LONG).show() } }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { u ->
         u?.let { ctx.contentResolver.openOutputStream(it)?.use { o -> o.write(Net.historyJson().toByteArray()) } } }
@@ -645,6 +659,18 @@ fun openFile(ctx: Context, path: String) {
             OutlinedButton({ vis.launch(Bt.discoverableIntent()) }, Modifier.fillMaxWidth()) { Icon(Icons.Filled.Bluetooth, null); Spacer(Modifier.width(8.dp)); Text("Let nearby devices find me (5 min)") }
             Text("Finds phones and PCs that are not on your Wi-Fi. Devices you have already paired are tried automatically; for new ones, make one of the two visible with this button.", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
             Text(Bt.diag(), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = cs.secondary)
+            Section("Wi-Fi only")
+            Panel(Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Wi-Fi Direct when there's no network", fontWeight = FontWeight.SemiBold)
+                        Text("Phones with Bluetooth off and no shared Wi-Fi connect to each other directly over Wi-Fi. Android may ask the other person to accept the first time.",
+                            style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    }
+                    Switch(WifiDirect.enabled, { WifiDirect.turn(it); Net.ver++ })
+                }
+            }
+            Text(WifiDirect.diag(), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = cs.secondary)
             Section("Computers")
             OutlinedButton({ ipDlg = true }, Modifier.fillMaxWidth()) { Icon(Icons.Filled.Computer, null); Spacer(Modifier.width(8.dp)); Text("Connect to a PC by address") }
             OutlinedButton({ logDlg = true }, Modifier.fillMaxWidth().padding(top = 6.dp)) { Icon(Icons.Filled.BugReport, null); Spacer(Modifier.width(8.dp)); Text("Connection log") }
@@ -652,19 +678,23 @@ fun openFile(ctx: Context, path: String) {
             Text(diag, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelSmall, color = cs.secondary)
             Section("Share files")
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button({ share.launch(arrayOf("*/*")) }, Modifier.weight(1f)) { Icon(Icons.Filled.QrCode2, null); Spacer(Modifier.width(6.dp)); Text("Share") }
+                Button({ share.launch(arrayOf("*/*")) }, Modifier.weight(1f)) { Icon(Icons.Filled.QrCode2, null); Spacer(Modifier.width(6.dp)); Text("Share files") }
                 OutlinedButton({ scan.launch(ScanOptions().setOrientationLocked(false).setBeepEnabled(false).setPrompt("Scan a Network QR code")) }, Modifier.weight(1f)) {
                     Icon(Icons.Filled.QrCodeScanner, null); Spacer(Modifier.width(6.dp)); Text("Scan QR")
                 }
             }
             Transfers()
             if (Net.qrShares.isNotEmpty()) Section("Shared with Network")
-            Net.qrShares.values.toList().forEach { q ->
+            Net.qrSets().forEach { set ->
+                val first = set.first().getString("fid")
                 Panel(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
                     Row(Modifier.padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(q.getString("name"), Modifier.weight(1f), maxLines = 1, fontWeight = FontWeight.SemiBold)
-                        IconButton({ qrImg = qr(Net.qrText(q.getString("fid"))) }) { Icon(Icons.Filled.QrCode2, "Show QR") }
-                        IconButton({ Net.stopQr(q.getString("fid")) }) { Icon(Icons.Filled.Close, "Stop sharing") }
+                        Column(Modifier.weight(1f)) {
+                            Text(if (set.size == 1) set[0].getString("name") else "${set.size} files", maxLines = 1, fontWeight = FontWeight.SemiBold)
+                            if (set.size > 1) Text(set.joinToString(", ") { it.getString("name") }, maxLines = 1, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                        }
+                        IconButton({ qrImg = qr(Net.qrText(first)); qrCount = set.size }) { Icon(Icons.Filled.QrCode2, "Show QR") }
+                        IconButton({ Net.stopQrSet(first) }) { Icon(Icons.Filled.Close, "Stop sharing") }
                     }
                 }
             }
@@ -694,31 +724,31 @@ fun openFile(ctx: Context, path: String) {
         confirmButton = { TextButton({ Net.clearHistory(); del = false }) { Text("Clear") } }, dismissButton = { TextButton({ del = false }) { Text("Cancel") } })
     qrImg?.let { img ->
         AlertDialog(onDismissRequest = { qrImg = null }, confirmButton = { TextButton({ qrImg = null }) { Text("Done") } },
-            title = { Text("Share with Network") },
+            title = { Text(if (qrCount > 1) "Share $qrCount files" else "Share with Network") },
             text = { Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Image(img, "QR code", Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)))
-                Text("Anyone nearby can scan this from Me → Scan QR to receive the file. Keep the app open until they have it.", Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall)
+                Text("Anyone nearby can scan this from Me → Scan QR to receive ${if (qrCount > 1) "all $qrCount files" else "the file"}. Keep the app open until they have ${if (qrCount > 1) "them" else "it"}.", Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall)
             } })
     }
 }
 
 // ---------------------------------------------------------------- audio rooms
-@Composable fun AudioTab(open: (String) -> Unit) {
+@Composable fun AudioTab(open: (String) -> Unit, back: (() -> Unit)? = null) {
     val v = Net.ver; var dlg by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            Header("Audio rooms", "Play one audio file on every device at the same moment")
+            Header("Media group", "Play audio (or a video's sound) on every device at the same moment", back)
             val rooms = Net.groups.values.filter { it.optString("type") == "audio" }
-            if (rooms.isEmpty()) Empty(Icons.Filled.MusicNote, "No audio rooms yet", "Create a room, or wait for one to appear from people nearby.")
+            if (rooms.isEmpty()) Empty(Icons.Filled.MusicNote, "No media groups yet", "Create one, or wait for one to appear from people nearby.")
             LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp)) {
                 val _lv = Net.ver
                 items(rooms, key = { it.getString("id") }) { GroupRow(it, false, open) }
             }
         }
         ExtendedFloatingActionButton(onClick = { dlg = true }, modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-            icon = { Icon(Icons.Filled.Add, null) }, text = { Text("New room") })
+            icon = { Icon(Icons.Filled.Add, null) }, text = { Text("New media group") })
     }
-    if (dlg) Ask("Room name", { Net.createGroup(it, null, "audio") }, { dlg = false })
+    if (dlg) Ask("Media group name", { Net.createGroup(it, null, "audio") }, { dlg = false })
 }
 
 @Composable fun AudioRoom(gid: String, back: () -> Unit) {
@@ -743,7 +773,7 @@ fun openFile(ctx: Context, path: String) {
                     Column(Modifier.padding(14.dp)) {
                         Text("People here", fontWeight = FontWeight.Bold)
                         Text((listOf("You") + others.values).joinToString(", "), Modifier.padding(top = 4.dp), color = cs.onSurfaceVariant)
-                        if (!Net.joined.contains(gid)) Text("Join this room first.", Modifier.padding(top = 4.dp), color = cs.error)
+                        if (!Net.joined.contains(gid)) Text("Join this media group first.", Modifier.padding(top = 4.dp), color = cs.error)
                     }
                 }
                 Button({ pick.launch(arrayOf("audio/*")) }, Modifier.fillMaxWidth().padding(top = 12.dp).height(52.dp), enabled = Net.joined.contains(gid)) {
@@ -765,9 +795,9 @@ fun openFile(ctx: Context, path: String) {
             item { Transfers() }
             item {
                 OutlinedButton({ leaveDlg = true }, Modifier.fillMaxWidth().padding(top = 20.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.error)) {
-                    Icon(Icons.AutoMirrored.Filled.ExitToApp, null); Spacer(Modifier.width(8.dp)); Text("Leave this room")
+                    Icon(Icons.AutoMirrored.Filled.ExitToApp, null); Spacer(Modifier.width(8.dp)); Text("Leave this media group")
                 }
-                if (leaveDlg) AlertDialog(onDismissRequest = { leaveDlg = false }, title = { Text("Leave this room?") }, text = { Text("You can join again later.") },
+                if (leaveDlg) AlertDialog(onDismissRequest = { leaveDlg = false }, title = { Text("Leave this media group?") }, text = { Text("You can join again later.") },
                     confirmButton = { TextButton({ Net.leaveGroup(gid); leaveDlg = false; back() }) { Text("Leave") } }, dismissButton = { TextButton({ leaveDlg = false }) { Text("Cancel") } })
             }
         }
@@ -921,8 +951,40 @@ fun openFile(ctx: Context, path: String) {
     val ctx = LocalContext.current; val clip = LocalClipboardManager.current
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) { while (true) { delay(1000); tick++ } }
-    val txt = remember(tick) { "Bluetooth ${if (Net.btOn()) "on" else "OFF"} · Wi-Fi ${if (wifiOn(ctx)) "on" else "OFF"} · Location ${if (locOn(ctx)) "on" else "OFF"} · missing permissions: ${missing(ctx).size}\n" + Lan.diag() + "\n" + Bt.diag() + "\n\n" + NLog.text() }
+    val txt = remember(tick) { "Bluetooth ${if (Net.btOn()) "on" else "OFF"} · Wi-Fi ${if (wifiOn(ctx)) "on" else "OFF"} · Location ${if (locOn(ctx)) "on" else "OFF"} · missing permissions: ${missing(ctx).joinToString { it.substringAfterLast('.') }.ifEmpty { "none" }}\n" +
+        "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · Network ${if (Net.uiVisible) "on screen" else "in background"} · reachable through the mesh: ${Mesh.reachable().size}\n" +
+        Lan.diag() + "\n" + Bt.diag() + "\n" + WifiDirect.diag() + "\n\n" + NLog.text() }
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Connection log") },
         confirmButton = { TextButton(onDismiss) { Text("Close") } }, dismissButton = { TextButton({ clip.setText(AnnotatedString(txt)) }) { Text("Copy") } },
         text = { Box(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) { Text(txt, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace) } })
+}
+
+// ---------------------------------------------------------------- extras
+/** The Extras tab: features that don't need a place in the bottom bar. More can be added to the list. */
+@Composable fun ExtrasTab(open: (String) -> Unit) {
+    val v = Net.ver; val cs = MaterialTheme.colorScheme
+    val reach = Mesh.reachable().size
+    val entries = listOf(
+        Triple("media", "Media group", "Play audio or a video's sound on everyone's device at once") to Icons.Filled.MusicNote,
+        Triple("calls", "Calls", if (reach > 0) "$reach ${if (reach == 1) "person" else "people"} you can call right now" else "Talk to anyone connected, even through other people") to Icons.Filled.Call,
+        Triple("friends", "Friends", "${Net.friends.size} friend${if (Net.friends.size == 1) "" else "s"} · ${Net.friends.keys.count { Net.near(it) }} in range") to Icons.Filled.People)
+    Column(Modifier.fillMaxSize()) {
+        Header("Extras", "More things you can do with Network")
+        LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
+            items(entries, key = { it.first.first }) { (t, ic) ->
+                val (key, title, sub) = t
+                Panel(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                    Row(Modifier.fillMaxWidth().clickable { open(key) }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(46.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Icon(ic, null, tint = cs.onPrimaryContainer) }
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text(sub, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 2)
+                        }
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = cs.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    }
 }

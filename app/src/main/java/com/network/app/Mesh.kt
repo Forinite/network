@@ -25,6 +25,8 @@ interface MeshHost {
     fun callAudio(): CallAudio
     /** The call started, changed state or ended: ringtone, notification, keeping the microphone alive in the background. */
     fun callStateChanged(c: Mesh.Call?)
+    /** A message that is not a call arrived through the mesh, addressed to this device (e.g. a private message from someone several hops away). */
+    fun meshData(src: String, o: JSONObject) {}
 }
 
 /** Microphone and speaker for a call: 16 kHz, mono, 16-bit. */
@@ -134,7 +136,11 @@ object Mesh {
                 if (!fresh(o.optString("mid"))) return true
                 val ttl = o.optInt("ttl", 1)
                 learn(o.optString("src"), o.optString("name"), from, TTL - ttl + 1)
-                if (o.optString("dst") == host.myId) onCallMsg(o.optString("src"), o.optString("name"), o.getJSONObject("b"))
+                if (o.optString("dst") == host.myId) {
+                    val b = o.getJSONObject("b")
+                    if (b.optString("t") == "data") { try { host.meshData(o.optString("src"), b.getJSONObject("d")) } catch (_: Exception) {} }
+                    else onCallMsg(o.optString("src"), o.optString("name"), b)
+                }
                 else if (ttl > 1) forward(o.put("ttl", ttl - 1), from)
             }
             else -> return false
@@ -147,6 +153,12 @@ object Mesh {
     }
     private fun sendTo(dst: String, body: JSONObject) {
         forward(JSONObject().put("k", "mu").put("dst", dst).put("src", host.myId).put("name", host.myName).put("mid", newMid()).put("ttl", TTL).put("b", body), null)
+    }
+
+    /** Sends app data (not a call) to [dst] through the mesh. False if no route is known right now. */
+    fun sendData(dst: String, d: JSONObject): Boolean {
+        if (dst == host.myId || !canReach(dst)) return false
+        sendTo(dst, JSONObject().put("t", "data").put("d", d)); return true
     }
 
     /** Handles a binary voice packet. Returns false if it isn't one. */

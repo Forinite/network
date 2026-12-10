@@ -45,6 +45,9 @@ object Lan {
     @Volatile var scans = 0
     @Volatile var lastError = ""
     private val linkIp = ConcurrentHashMap<String, String>()
+    private val linkRank = ConcurrentHashMap<String, Int>()
+    private val linkClose = ConcurrentHashMap<String, () -> Unit>()
+    private val linkRx = ConcurrentHashMap<String, Long>()        // link -> time of the last frame received (any kind)
     private val linkVia = ConcurrentHashMap<String, String>()   // link -> "Wi-Fi" | "Bluetooth"
     fun via(link: String): String = linkVia[link] ?: ""
     fun linkCount() = links.size
@@ -55,13 +58,28 @@ object Lan {
 
     fun start(h: LanHost) {
         if (started) return; started = true; host = h
-        bg { serve() }; bg { listen() }; bg { beacon() }; bg { scanLoop() }
+        bg { serve() }; bg { listen() }; bg { beacon() }; bg { scanLoop() }; bg { keepAlive() }
+    }
+
+    /** Pings every link and closes the ones that have been silent for too long (a Wi-Fi drop does not always close the socket). */
+    private fun keepAlive() {
+        while (true) {
+            Thread.sleep(15_000)
+            val now = System.currentTimeMillis()
+            for (l in links.keys.toList()) {
+                if (now - (linkRx[l] ?: now) > 50_000) { NLog.add("link $l went silent, closing it"); linkClose[l]?.invoke(); continue }
+                val d = links[l] ?: continue
+                pools.getOrPut(l) { Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } } }.execute {
+                    try { frame(d, 3, ByteArray(0)) } catch (_: Exception) { try { d.close() } catch (_: Exception) {} }
+                }
+            }
+        }
     }
     private fun bg(f: () -> Unit) = Thread { try { f() } catch (_: Exception) {} }.apply { isDaemon = true }.start()
 
     fun connectTo(ip: String, port: Int = TCP) {
         if (!started) return
-        bg { val s = Socket(); s.connect(InetSocketAddress(ip, port), 4000); session(s) }
+        bg { val s = Socket(); s.connect(InetSocketAddress(ip, port), 4000); session(s, true) }
     }
 
     fun sendJson(link: String, o: JSONObject) {
@@ -85,9 +103,15 @@ object Lan {
     private fun frame(d: DataOutputStream, type: Int, b: ByteArray) = synchronized(d) { d.writeByte(type); d.writeInt(b.size); d.write(b); d.flush() }
 
     private fun serve() {
-        val ss = ServerSocket()
-        try { ss.reuseAddress = true; ss.bind(InetSocketAddress(TCP)); listening = true; NLog.add("Wi-Fi: listening on TCP $TCP") } catch (e: Exception) { lastError = "port $TCP busy: ${e.message}"; NLog.add("Wi-Fi: " + lastError); return }
-        while (true) { val s = ss.accept(); bg { session(s) } }
+        while (true) {
+            val ss = ServerSocket()
+            try {
+                ss.reuseAddress = true; ss.bind(InetSocketAddress(TCP)); listening = true; lastError = ""; NLog.add("Wi-Fi: listening on TCP $TCP")
+                while (true) { val s = ss.accept(); bg { session(s, false) } }
+            } catch (e: Exception) { listening = false; lastError = "TCP $TCP: ${e.message}"; NLog.add("Wi-Fi: $lastError (retrying)") }
+            finally { try { ss.close() } catch (_: Exception) {} }
+            Thread.sleep(10_000)
+        }
     }
 
     private fun beacon() {
@@ -107,26 +131,34 @@ object Lan {
     }
 
     private fun listen() {
-        val sock = DatagramSocket(null)
-        try { sock.reuseAddress = true; sock.bind(InetSocketAddress(UDP)); udpOk = true; NLog.add("Wi-Fi: listening for announcements on UDP $UDP") } catch (e: Exception) { lastError = "UDP $UDP busy: ${e.message}"; NLog.add("Wi-Fi: " + lastError); return }
-        val buf = ByteArray(2048)
         while (true) {
-            val p = DatagramPacket(buf, buf.size); sock.receive(p)
+            val sock = DatagramSocket(null)
             try {
-                val o = JSONObject(String(p.data, 0, p.length))
-                if (o.optString("app") != "networkapp") continue
-                val rid = o.getString("id"); if (rid == host.myId) continue
-                val ip = p.address.hostAddress ?: continue
-                beacons++; lastBeacon = ip; if (heard.add(rid)) NLog.add("Wi-Fi: heard ${o.optString("name")} at $ip")
-                if (links.containsKey("lan:$rid") || !dialing.add(rid)) continue
-                val port = o.optInt("port", TCP)
-                bg {
-                    try {
-                        if (host.myId > rid) Thread.sleep(5000)      // lower id dials first; the other only if that did not happen
-                        if (!links.containsKey("lan:$rid")) { val s = Socket(); s.connect(InetSocketAddress(ip, port), 3000); session(s) }
-                    } finally { dialing.remove(rid) }
+                sock.reuseAddress = true; sock.bind(InetSocketAddress(UDP)); udpOk = true; NLog.add("Wi-Fi: listening for announcements on UDP $UDP")
+                val buf = ByteArray(2048)
+                while (true) {
+                    val p = DatagramPacket(buf, buf.size); sock.receive(p)
+                    try { onBeacon(p) } catch (_: Exception) {}
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) { udpOk = false; lastError = "UDP $UDP: ${e.message}"; NLog.add("Wi-Fi: $lastError (retrying)") }
+            finally { try { sock.close() } catch (_: Exception) {} }
+            Thread.sleep(10_000)
+        }
+    }
+
+    private fun onBeacon(p: DatagramPacket) {
+        val o = JSONObject(String(p.data, 0, p.length))
+        if (o.optString("app") != "networkapp") return
+        val rid = o.getString("id"); if (rid == host.myId) return
+        val ip = p.address.hostAddress ?: return
+        beacons++; lastBeacon = ip; if (heard.add(rid)) NLog.add("Wi-Fi: heard ${o.optString("name")} at $ip")
+        if (links.containsKey("lan:$rid") || !dialing.add(rid)) return
+        val port = o.optInt("port", TCP)
+        bg {
+            try {
+                if (host.myId > rid) Thread.sleep(5000)      // lower id dials first; the other only if that did not happen
+                if (!links.containsKey("lan:$rid")) { val s = Socket(); s.connect(InetSocketAddress(ip, port), 3000); session(s, true) }
+            } finally { dialing.remove(rid) }
         }
     }
 
@@ -157,44 +189,61 @@ object Lan {
         for (pre in prefixes.take(4)) for (i in 1..254) {
             val ip = pre + i
             if (ip in mine || ip in taken) continue
-            pool.execute { try { val s = Socket(); s.connect(InetSocketAddress(ip, TCP), 400); NLog.add("Wi-Fi: scan reached $ip"); bg { session(s) } } catch (_: Exception) {} }
+            pool.execute { try { val s = Socket(); s.connect(InetSocketAddress(ip, TCP), 400); NLog.add("Wi-Fi: scan reached $ip"); bg { session(s, true) } } catch (_: Exception) {} }
         }
         pool.shutdown(); pool.awaitTermination(40, TimeUnit.SECONDS)
     }
 
-    private fun session(s: Socket) {
+    private fun session(s: Socket, outgoing: Boolean) {
         try { s.tcpNoDelay = true; s.keepAlive = true; s.soTimeout = 10_000 } catch (_: Exception) {}   // must say hello within 10 s
-        runLink(s.getInputStream(), s.getOutputStream(), s.inetAddress?.hostAddress ?: "", "Wi-Fi", { s.soTimeout = 0 }) { try { s.close() } catch (_: Exception) {} }
+        runLink(s.getInputStream(), s.getOutputStream(), s.inetAddress?.hostAddress ?: "", "Wi-Fi", outgoing, { s.soTimeout = 0 }) { try { s.close() } catch (_: Exception) {} }
     }
 
     /**
      * Runs the same framed protocol over any byte stream that is not a plain TCP socket (Bluetooth RFCOMM).
      * Blocks until the link closes, so call it from its own thread. [addr] is only used for logging.
      */
-    fun attach(inp: InputStream, out: OutputStream, addr: String, via: String, close: () -> Unit) {
+    fun attach(inp: InputStream, out: OutputStream, addr: String, via: String, close: () -> Unit, outgoing: Boolean = false) {
         val hello = java.util.concurrent.atomic.AtomicBoolean(false)
         Thread { try { Thread.sleep(10_000) } catch (_: Exception) {}; if (!hello.get()) close() }.apply { isDaemon = true; start() }   // no read timeout on these streams
-        runLink(inp, out, addr, via, { hello.set(true) }, close)
+        runLink(inp, out, addr, via, outgoing, { hello.set(true) }, close)
     }
 
-    private fun runLink(inp: InputStream, outp: OutputStream, ip: String, via: String, onHello: () -> Unit, close: () -> Unit) {
+    private fun runLink(inp: InputStream, outp: OutputStream, ip: String, via: String, outgoing: Boolean, onHello: () -> Unit, close: () -> Unit) {
         var link: String? = null
+        var dout: DataOutputStream? = null
         try {
             val din = DataInputStream(BufferedInputStream(inp, 65536))
-            val dout = DataOutputStream(BufferedOutputStream(outp, 65536))
-            frame(dout, 0, JSONObject().put("k", "hi").put("id", host.myId).put("name", host.myName).toString().toByteArray())
+            val out = DataOutputStream(BufferedOutputStream(outp, 65536)); dout = out
+            frame(out, 0, JSONObject().put("k", "hi").put("id", host.myId).put("name", host.myName).toString().toByteArray())
             while (true) {
                 val type = din.readUnsignedByte(); val len = din.readInt()
                 if (len < 0 || len > 16_000_000) break
                 val buf = ByteArray(len); din.readFully(buf)
+                link?.let { linkRx[it] = System.currentTimeMillis() }
                 if (type == 0) {
                     val o = JSONObject(String(buf, Charsets.UTF_8))
                     val cur = link
                     if (cur == null) {
                         if (o.optString("k") != "hi") break
                         val id = o.getString("id"); val nm = o.optString("name"); val l = "lan:$id"
-                        if (id == host.myId || links.putIfAbsent(l, dout) != null) break
-                        link = l; NLog.add("$via: linked with $nm ($id)"); onHello(); linkIp[l] = ip; linkVia[l] = via; host.runMain { host.lanUp(l, "$id|$nm") }
+                        if (id == host.myId) break
+                        // Two devices can dial each other at the same moment. Both must keep the SAME connection or the link dies on both sides:
+                        // prefer the one started by the device with the lower id, then Wi-Fi over Bluetooth.
+                        val rank = (if (outgoing == (host.myId < id)) 2 else 0) + (if (via == "Wi-Fi") 1 else 0)
+                        var isNew = true
+                        synchronized(links) {
+                            val old = links[l]
+                            if (old != null) {
+                                if (rank <= (linkRank[l] ?: 0)) return@synchronized
+                                isNew = false; val oldClose = linkClose[l]; links[l] = out; try { oldClose?.invoke() } catch (_: Exception) {}
+                            } else links[l] = out
+                            link = l
+                        }
+                        if (link == null) break
+                        linkRank[l] = rank; linkClose[l] = close; linkRx[l] = System.currentTimeMillis()
+                        NLog.add("$via: linked with $nm ($id)"); onHello(); linkIp[l] = ip; linkVia[l] = via
+                        if (isNew) host.runMain { host.lanUp(l, "$id|$nm") }
                     } else {
                         if (o.optString("k") == "fe") closeRx(o.getLong("pid"))
                         host.runMain { host.lanJson(cur, o) }
@@ -204,7 +253,13 @@ object Lan {
             }
         } catch (_: Exception) {
         } finally {
-            link?.let { l -> NLog.add("$via: link closed $l"); links.remove(l); linkIp.remove(l); linkVia.remove(l); pools.remove(l)?.shutdown(); host.runMain { host.lanDown(l) } }
+            link?.let { l ->
+                // only the connection that is currently THE link may tear it down (a replaced duplicate must not)
+                if (dout != null && links.remove(l, dout)) {
+                    NLog.add("$via: link closed $l"); linkIp.remove(l); linkVia.remove(l); linkRank.remove(l); linkClose.remove(l); linkRx.remove(l)
+                    pools.remove(l)?.shutdown(); host.runMain { host.lanDown(l) }
+                }
+            }
             close()
         }
     }

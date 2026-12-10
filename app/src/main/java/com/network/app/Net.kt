@@ -71,7 +71,7 @@ object Net : LanHost, MeshHost {
         cc = Nearby.getConnectionsClient(app); PhoneAudio.app = app
         myId = UUID.randomUUID().toString().take(8)
         try {
-            val o = JSONObject(store().readText())
+            val o = JSONObject(try { store().readText() } catch (e: Exception) { File(store().parentFile, "net.json.tmp").readText() })
             myId = o.getString("id"); myName = o.optString("name")
             o.getJSONArray("groups").objs().forEach { groups[it.getString("id")] = it }
             val j = o.getJSONArray("joined"); for (i in 0 until j.length()) joined.add(j.getString(i))
@@ -89,16 +89,30 @@ object Net : LanHost, MeshHost {
             Mesh.ringIncoming = o.optBoolean("ring", true); WifiDirect.enabled = o.optBoolean("wfd", true)
         } catch (_: Exception) {}
     }
-    private fun save() { try {
-        store().writeText(JSONObject().put("id", myId).put("name", myName)
+    // Saving: the JSON is built on the main thread (the data lives there) at most every ~1 s, written on a background thread to a temp file
+    // and renamed over the real one, so a crash or a full disk in the middle can never leave a half-written (= lost) data file.
+    private var savePending = false
+    private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } }
+    private val saveJob = Runnable { flush() }
+    private fun save() { if (savePending) return; savePending = true; h.postDelayed(saveJob, 1000) }
+    /** Writes now if a save is waiting (called when the app leaves the screen). */
+    fun flush() {
+        if (!savePending) return; savePending = false; h.removeCallbacks(saveJob)
+        val txt = try { buildJson() } catch (_: Exception) { return }
+        writer.execute { try {
+            val f = store(); val t = File(f.parentFile, f.name + ".tmp")
+            t.writeText(txt); if (!t.renameTo(f)) { f.delete(); t.renameTo(f) }
+        } catch (_: Exception) {} }
+    }
+    private fun buildJson(): String =
+        JSONObject().put("id", myId).put("name", myName)
             .put("groups", JSONArray(groups.values.toList())).put("joined", JSONArray(joined.toList()))
             .put("posts", JSONArray(posts.values.toList())).put("msgs", JSONArray(msgs.values.toList()))
             .put("history", JSONArray(history.values.toList())).put("incoming", JSONArray(incoming))
             .put("received", JSONArray(received)).put("gfiles", JSONArray(gfiles)).put("qr", JSONArray(qrShares.values.toList()))
             .put("auto", JSONArray(autoAccept.toList())).put("declined", JSONArray(declined.toList())).put("hshared", JSONArray(histShared.toList())).put("hstate", JSONObject(histState as Map<*, *>))
             .put("ring", Mesh.ringIncoming).put("wfd", WifiDirect.enabled)
-            .put("friends", JSONArray(friends.map { JSONObject().put("id", it.key).put("name", it.value) })).toString())
-    } catch (_: Exception) {} }
+            .put("friends", JSONArray(friends.map { JSONObject().put("id", it.key).put("name", it.value) })).toString()
     private fun touch() { ver++; save(); ShareTargets.refresh() }
     fun setName(n: String) { myName = n; touch() }
     /** Change display name; the unique id stays the same so friends still recognise you. */
@@ -333,8 +347,20 @@ object Net : LanHost, MeshHost {
         val m = JSONObject().put("id", UUID.randomUUID().toString()).put("to", to).put("from", myId).put("fromName", myName)
             .put("text", text).put("t", System.currentTimeMillis()).put("sent", false)
         msgs[m.getString("id")] = m
-        peerEp(to)?.let { send(it, w("m", m)); m.put("sent", true) }
+        val ep = peerEp(to)
+        if (ep != null) { send(ep, w("m", m)); m.put("sent", true) }
+        else Mesh.sendData(to, w("m", m))            // reachable through other people's devices: relayed; "sent" is set when they confirm
         touch()
+    }
+    /** Private messages that were not confirmed yet: send again whenever the person has become reachable (directly or through others). */
+    private fun dmRetry() {
+        var ch = false
+        msgs.values.filter { it.optString("g").isEmpty() && it.optString("from") == myId && !it.optBoolean("sent") }.forEach { m ->
+            val to = m.optString("to"); val ep = peerEp(to)
+            if (ep != null) { send(ep, w("m", m)); m.put("sent", true); ch = true } else Mesh.sendData(to, w("m", m))
+        }
+        if (ch) touch()
+        postLater(20_000) { dmRetry() }
     }
     fun dmThread(other: String) = msgs.values.filter {
         it.optString("g").isEmpty() && ((it.optString("from") == myId && it.optString("to") == other) || (it.optString("from") == other && it.optString("to") == myId))
@@ -703,14 +729,23 @@ object Net : LanHost, MeshHost {
     private fun startAudioLoops() {
         if (loopsOn) return; loopsOn = true
         audDir().listFiles()?.forEach { it.delete() }
-        postLater(2000) { beatTick() }; postLater(2500) { pullTick() }
+        postLater(2000) { beatTick() }; postLater(2500) { pullTick() }; postLater(20_000) { dmRetry() }
     }
     private fun beatTick() {
         joined.filter { groups[it]?.optString("type") == "audio" }.forEach { g -> flood(JSONObject().put("k", "ap").put("g", g).put("id", myId).put("name", myName)) }
         postLater(5000) { beatTick() }
     }
     /** Every 1.5 s: if a stream stalled, ask neighbours for the first missing block (repairs gaps, serves late joiners and relay chains). */
+    private val reapAt = HashMap<String, Long>()
     private fun pullTick() {
+        val t = System.currentTimeMillis()
+        for ((fid, st) in streams.toMap()) {          // free the file of a stream that finished or was stopped (30 s later, in case someone still asks for blocks)
+            val state = aus[fid]?.optString("state")
+            if (state == "stopped" || state == "done" || state == "error") {
+                val at = reapAt.getOrPut(fid) { t }
+                if (t - at > 30_000) { streams.remove(fid); streamsBySid.remove(st.sid); reapAt.remove(fid); st.close(); try { File(audDir(), "$fid.apcm").delete() } catch (_: Exception) {} }
+            } else reapAt.remove(fid)
+        }
         for ((fid, st) in streams.toMap()) {
             val au = aus[fid] ?: continue
             if (au.optBoolean("mine") || st.have >= st.total || fid in auStop) continue
@@ -1067,6 +1102,15 @@ object Net : LanHost, MeshHost {
     override fun meshLater(ms: Long, r: () -> Unit) = postLater(ms, r)
     override fun meshChanged() { ver++ }
     override fun meshSave() { save() }
+    override fun meshData(src: String, o: JSONObject) {
+        when (o.optString("k")) {
+            "m" -> {   // a private message relayed to me: store it and confirm, so the sender stops retrying
+                val m = o.getJSONObject("d")
+                if (m.optString("g").isEmpty() && m.optString("to") == myId) { handle(src, o); Mesh.sendData(src, JSONObject().put("k", "mack").put("id", m.getString("id"))) }
+            }
+            "mack" -> msgs[o.getString("id")]?.let { if (!it.optBoolean("sent")) { it.put("sent", true); touch() } }
+        }
+    }
     override fun canAutoAnswer() = PhoneAudio.micAllowed()
     override fun callAudio(): CallAudio = PhoneAudio
     override fun callStateChanged(c: Mesh.Call?) {

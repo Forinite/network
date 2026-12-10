@@ -82,7 +82,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); setIntent(i); Incoming.handle(this, i) }
     override fun onStart() { super.onStart(); Net.uiVisible = true; Net.kick(); NetService.refreshTypes(this) }
-    override fun onStop() { Net.uiVisible = false; super.onStop() }
+    override fun onStop() { Net.uiVisible = false; Net.flush(); super.onStop() }
 }
 
 // ---------------------------------------------------------------- theme
@@ -953,7 +953,7 @@ fun openFile(ctx: Context, path: String) {
     LaunchedEffect(Unit) { while (true) { delay(1000); tick++ } }
     val txt = remember(tick) { "Bluetooth ${if (Net.btOn()) "on" else "OFF"} · Wi-Fi ${if (wifiOn(ctx)) "on" else "OFF"} · Location ${if (locOn(ctx)) "on" else "OFF"} · missing permissions: ${missing(ctx).joinToString { it.substringAfterLast('.') }.ifEmpty { "none" }}\n" +
         "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · Network ${if (Net.uiVisible) "on screen" else "in background"} · reachable through the mesh: ${Mesh.reachable().size}\n" +
-        Lan.diag() + "\n" + Bt.diag() + "\n" + WifiDirect.diag() + "\n\n" + NLog.text() }
+        Lan.diag() + "\n" + Bt.diag() + "\n" + Bt.nearbyText() + "\n" + WifiDirect.diag() + "\n\n" + NLog.text() }
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Connection log") },
         confirmButton = { TextButton(onDismiss) { Text("Close") } }, dismissButton = { TextButton({ clip.setText(AnnotatedString(txt)) }) { Text("Copy") } },
         text = { Box(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) { Text(txt, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace) } })

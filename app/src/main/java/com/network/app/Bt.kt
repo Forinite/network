@@ -36,6 +36,54 @@ object Bt {
     private val seen = ConcurrentHashMap<String, Long>()                  // addresses heard in a scan -> time
     private val fails = ConcurrentHashMap<String, Int>()
 
+    /** Everything Bluetooth has heard around us (phones, PCs, headphones, watches, tags...), whether or not it runs Network. */
+    class Sight(val addr: String, var name: String, var kind: String, var rssi: Int, var first: Long, var last: Long, var count: Int, var ble: Boolean)
+    private val sights = ConcurrentHashMap<String, Sight>()
+    private var loggedThisMinute = 0
+    private var minuteStart = 0L
+
+    private fun kindOf(major: Int?): String = when (major) {
+        BluetoothClass.Device.Major.PHONE -> "phone"
+        BluetoothClass.Device.Major.COMPUTER -> "computer"
+        BluetoothClass.Device.Major.AUDIO_VIDEO -> "audio"
+        BluetoothClass.Device.Major.PERIPHERAL -> "input device"
+        BluetoothClass.Device.Major.WEARABLE -> "wearable"
+        BluetoothClass.Device.Major.HEALTH -> "health"
+        BluetoothClass.Device.Major.IMAGING -> "printer/camera"
+        BluetoothClass.Device.Major.TOY -> "toy"
+        BluetoothClass.Device.Major.NETWORKING -> "network"
+        null -> "unknown"
+        else -> "other"
+    }
+
+    /** Remember a device that was heard; log it the first time (at most 25 new ones a minute so the log stays readable). */
+    private fun sighted(addr: String, name: String?, major: Int?, rssi: Int, ble: Boolean) {
+        val now = System.currentTimeMillis()
+        val old = sights[addr]
+        if (old == null) {
+            val sg = Sight(addr, name ?: "", if (ble && major == null) "BLE device" else kindOf(major), rssi, now, now, 1, ble)
+            sights[addr] = sg; found = sights.size
+            if (now - minuteStart > 60_000) { minuteStart = now; loggedThisMinute = 0 }
+            if (loggedThisMinute++ < 25) NLog.add("Bluetooth saw: ${if (sg.name.isNotEmpty()) sg.name else "(no name)"} [$addr] ${sg.kind}${if (rssi > -200) ", $rssi dBm" else ""}${if (ble) " (BLE)" else ""}")
+        } else {
+            old.last = now; old.count++; if (rssi > -200) old.rssi = rssi
+            if (!name.isNullOrEmpty() && old.name.isEmpty()) { old.name = name; old.kind = if (major != null) kindOf(major) else old.kind }
+            if (!ble) old.ble = false
+        }
+    }
+
+    /** Devices heard in the last 5 minutes, strongest first, for the connection log. */
+    fun nearbyText(): String {
+        val now = System.currentTimeMillis()
+        val l = sights.values.filter { now - it.last < 5 * 60_000 }.sortedByDescending { it.rssi }
+        if (l.isEmpty()) return "Bluetooth nearby: nothing heard yet (needs the scan to run; screen on helps)"
+        val sb = StringBuilder("Bluetooth nearby: ${l.size} device${if (l.size == 1) "" else "s"} heard in the last 5 min")
+        l.take(12).forEach { sb.append("\n  • ").append(if (it.name.isNotEmpty()) it.name else "(no name)").append(" [").append(it.addr).append("] ").append(it.kind)
+            if (it.rssi > -200) sb.append(", ").append(it.rssi).append(" dBm"); sb.append(", ").append((now - it.last) / 1000).append(" s ago") }
+        if (l.size > 12) sb.append("\n  … and ${l.size - 12} more")
+        return sb.toString()
+    }
+
     @Volatile var paired = 0
     @Volatile var lastDial = ""
     fun diag() = "Bluetooth link ${if (listening) "ready" else "NOT listening"} · paired: $paired · scans found: $found · tries: $tries" +
@@ -64,7 +112,10 @@ object Bt {
                 if (i.action == BluetoothDevice.ACTION_FOUND) {
                     val d = (if (android.os.Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                              else @Suppress("DEPRECATION") i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)) ?: return
-                    if (plausible(d)) { if (seen.put(d.address, System.currentTimeMillis()) == null) found++ }
+                    val rssi = i.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt().let { if (it == Short.MIN_VALUE.toInt()) -999 else it }
+                    val major = try { d.bluetoothClass?.majorDeviceClass } catch (_: Exception) { null }
+                    sighted(d.address, try { d.name } catch (_: Exception) { null } ?: i.getStringExtra(BluetoothDevice.EXTRA_NAME), major, rssi, false)
+                    if (plausible(d)) seen[d.address] = System.currentTimeMillis()
                 }
             }
         }
@@ -107,7 +158,7 @@ object Bt {
         if (!active.add(addr)) { try { s.close() } catch (_: Exception) {}; return }
         try {
             fails.remove(addr)
-            Lan.attach(s.inputStream, s.outputStream, addr, "Bluetooth") { try { s.close() } catch (_: Exception) {} }
+            Lan.attach(s.inputStream, s.outputStream, addr, "Bluetooth", close = { try { s.close() } catch (_: Exception) {} }, outgoing = !incoming)
         } finally { active.remove(addr); nextTry[addr] = System.currentTimeMillis() + 20_000; try { s.close() } catch (_: Exception) {} }
     }
 
@@ -141,7 +192,22 @@ object Bt {
 
     private fun scan(ms: Long) {
         val ad = adapter() ?: return
-        try { if (ad.isDiscovering) ad.cancelDiscovery(); ad.startDiscovery(); Thread.sleep(ms) } finally { try { ad.cancelDiscovery() } catch (_: Exception) {} }
+        val le = try { ad.bluetoothLeScanner } catch (_: Exception) { null }
+        val cb = object : android.bluetooth.le.ScanCallback() {
+            override fun onScanResult(t: Int, r: android.bluetooth.le.ScanResult) {
+                val d = r.device ?: return
+                sighted(d.address, try { r.scanRecord?.deviceName ?: d.name } catch (_: Exception) { null }, try { d.bluetoothClass?.majorDeviceClass } catch (_: Exception) { null }, r.rssi, true)
+            }
+            override fun onScanFailed(e: Int) { lastError = "BLE scan failed ($e)" }
+        }
+        try {
+            if (ad.isDiscovering) ad.cancelDiscovery(); ad.startDiscovery()
+            try { le?.startScan(cb) } catch (e: Exception) { lastError = "BLE scan: ${e.message}" }
+            Thread.sleep(ms)
+        } finally {
+            try { ad.cancelDiscovery() } catch (_: Exception) {}
+            try { le?.stopScan(cb) } catch (_: Exception) {}
+        }
     }
 
     private fun dial(d: BluetoothDevice) {

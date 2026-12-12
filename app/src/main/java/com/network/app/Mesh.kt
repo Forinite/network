@@ -134,6 +134,7 @@ object Mesh {
 
     /** Everyone this device can reach right now, directly or through others: id -> (name, hops). */
     fun reachable(): Map<String, Pair<String, Int>> {
+        if (!started) return emptyMap()          // the screen draws before the network starts
         val r = LinkedHashMap<String, Pair<String, Int>>()
         val t = now(); val links = host.meshLinks()
         reach.values.filter { t - it.seen < 25_000 && links.containsKey(it.via) }.sortedBy { it.hops }.forEach { r[it.id] = it.name to it.hops }

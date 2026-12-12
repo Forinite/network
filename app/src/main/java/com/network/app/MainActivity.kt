@@ -78,13 +78,41 @@ import java.util.*
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(s: Bundle?) {
-        super.onCreate(s); enableEdgeToEdge(); Net.init(this)
+        super.onCreate(s); enableEdgeToEdge()
+        // If the app ever crashes, keep the reason and show it on the next start so it can be copied and reported
+        val crashFile = File(filesDir, "crash.txt")
+        if (Thread.getDefaultUncaughtExceptionHandler() !is CrashSaver) Thread.setDefaultUncaughtExceptionHandler(CrashSaver(crashFile, Thread.getDefaultUncaughtExceptionHandler()))
+        val crash = try { if (crashFile.exists()) crashFile.readText() else null } catch (_: Exception) { null }
+        Net.init(this)
         if (s == null) Incoming.handle(this, intent)      // started from another app's Share / Open with
-        setContent { NetTheme { Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { App() } } }
+        setContent { NetTheme { Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            var report by remember { mutableStateOf(crash) }
+            val r = report
+            if (r == null) App() else CrashScreen(r) { crashFile.delete(); report = null }
+        } } }
     }
     override fun onNewIntent(i: Intent) { super.onNewIntent(i); setIntent(i); Incoming.handle(this, i) }
     override fun onStart() { super.onStart(); Net.uiVisible = true; Net.kick(); NetService.refreshTypes(this) }
     override fun onStop() { Net.uiVisible = false; Net.flush(); super.onStop() }
+}
+
+private class CrashSaver(val file: File, val next: Thread.UncaughtExceptionHandler?) : Thread.UncaughtExceptionHandler {
+    override fun uncaughtException(t: Thread, e: Throwable) {
+        try { file.writeText("Android ${Build.VERSION.RELEASE}, ${Build.MODEL}\n" + e.stackTraceToString().take(6000)) } catch (_: Exception) {}
+        next?.uncaughtException(t, e)
+    }
+}
+
+@Composable private fun CrashScreen(text: String, go: () -> Unit) {
+    val clip = LocalClipboardManager.current
+    Column(Modifier.fillMaxSize().systemBarsPadding().padding(20.dp)) {
+        Text("Network stopped last time", style = MaterialTheme.typography.titleLarge)
+        Text(text, Modifier.weight(1f).padding(vertical = 12.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+        Row {
+            Button({ clip.setText(AnnotatedString(text)) }) { Text("Copy") }; Spacer(Modifier.width(8.dp))
+            OutlinedButton(go) { Text("Continue") }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- theme

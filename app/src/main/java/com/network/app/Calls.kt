@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.*
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.VibrationEffect
@@ -46,6 +47,7 @@ object PhoneAudio : CallAudio {
     @Volatile private var track: AudioTrack? = null
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
+    private var agc: AutomaticGainControl? = null
     private fun am(): AudioManager? = app.getSystemService(AudioManager::class.java)
 
     fun micAllowed() = ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -55,12 +57,14 @@ object PhoneAudio : CallAudio {
         stopMic()
         return try {
             val min = AudioRecord.getMinBufferSize(Mesh.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val r = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, Mesh.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, Mesh.FRAME * 4))
+            val r = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, Mesh.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, Mesh.FRAME * 8))
             if (r.state != AudioRecord.STATE_INITIALIZED) { r.release(); return false }
             try { if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(r.audioSessionId)?.apply { enabled = true } } catch (_: Exception) {}
             try { if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(r.audioSessionId)?.apply { enabled = true } } catch (_: Exception) {}
+            try { if (AutomaticGainControl.isAvailable()) agc = AutomaticGainControl.create(r.audioSessionId)?.apply { enabled = true } } catch (_: Exception) {}
             r.startRecording(); rec = r
             Thread({
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
                 val buf = ShortArray(Mesh.FRAME)
                 try {
                     outer@ while (rec === r) {
@@ -76,15 +80,16 @@ object PhoneAudio : CallAudio {
     override fun stopMic() {
         val r = rec; rec = null
         try { r?.stop() } catch (_: Exception) {}; try { r?.release() } catch (_: Exception) {}
-        try { aec?.release() } catch (_: Exception) {}; try { ns?.release() } catch (_: Exception) {}; aec = null; ns = null
+        try { aec?.release() } catch (_: Exception) {}; try { ns?.release() } catch (_: Exception) {}; try { agc?.release() } catch (_: Exception) {}; aec = null; ns = null; agc = null
     }
     override fun openSpeaker(): Boolean = try {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
         am()?.mode = AudioManager.MODE_IN_COMMUNICATION
         val min = AudioTrack.getMinBufferSize(Mesh.RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val t = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(Mesh.RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-            .setBufferSizeInBytes(maxOf(min, Mesh.FRAME * 2 * 3)).setTransferMode(AudioTrack.MODE_STREAM).build()
+            .setBufferSizeInBytes(maxOf(min, Mesh.FRAME * 2 * 2)).setTransferMode(AudioTrack.MODE_STREAM).build()
         t.play(); track = t; true
     } catch (_: Exception) { false }
     override fun play(pcm: ShortArray) { track?.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING) }

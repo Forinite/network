@@ -22,6 +22,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -182,13 +184,22 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
 }
 
 @Composable fun NearbyChip() {
-    rv(); val n = Net.peers.size
-    Surface(shape = CircleShape, color = if (n > 0) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant) {
+    rv(); val people = Mesh.reachable(); val n = people.size
+    var show by remember { mutableStateOf(false) }
+    Surface(onClick = { show = true }, shape = CircleShape, color = if (n > 0) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(8.dp).clip(CircleShape).background(if (n > 0) Online else Away)); Spacer(Modifier.width(6.dp))
-            Text("$n nearby", style = MaterialTheme.typography.labelMedium)
+            Text("$n connected", style = MaterialTheme.typography.labelMedium)
         }
     }
+    if (show) AlertDialog(onDismissRequest = { show = false }, confirmButton = { TextButton({ show = false }) { Text("Close") } },
+        title = { Text("$n connected device${if (n == 1) "" else "s"}") },
+        text = { LazyColumn(Modifier.heightIn(max = 360.dp)) {
+            items(people.entries.toList()) { (id, p) -> Column(Modifier.padding(vertical = 6.dp)) {
+                Text(p.first, fontWeight = FontWeight.SemiBold)
+                Text(Net.where(id), style = MaterialTheme.typography.bodySmall)
+            } }
+        } })
 }
 
 @Composable fun Ask(title: String, onOk: (String) -> Unit, onDismiss: () -> Unit) {
@@ -210,6 +221,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable fun ChatList(list: List<JSONObject>, modifier: Modifier, showName: Boolean) {
     val st = rememberLazyListState()
     LaunchedEffect(list.size) { if (list.isNotEmpty()) st.animateScrollToItem(list.size - 1) }
@@ -218,6 +230,9 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
         return
     }
     val cs = MaterialTheme.colorScheme
+    val clip = LocalClipboardManager.current
+    var forward by remember { mutableStateOf<String?>(null) }
+    forward?.let { t -> ForwardDialog(t) { forward = null } }
     LazyColumn(modifier.fillMaxWidth(), state = st, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         val _lv = Net.ver
         items(list, key = { it.getString("id") }) { m ->
@@ -227,8 +242,14 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
             Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
                 Surface(shape = RoundedCornerShape(18.dp, 18.dp, if (mine) 4.dp else 18.dp, if (mine) 18.dp else 4.dp),
                     color = if (mine) cs.primary else cs.surface, shadowElevation = if (mine) 0.dp else 1.dp, modifier = Modifier.widthIn(max = 290.dp)) {
-                    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    var menu by remember { mutableStateOf(false) }
+                    DropdownMenu(menu, { menu = false }) {
+                        DropdownMenuItem({ Text("Copy") }, { clip.setText(AnnotatedString(m.getString("text"))); menu = false }, leadingIcon = { Icon(Icons.Filled.ContentCopy, null) })
+                        DropdownMenuItem({ Text("Forward") }, { forward = m.getString("text"); menu = false }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.Send, null) })
+                    }
+                    Column(Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true }).padding(horizontal = 12.dp, vertical = 8.dp)) {
                         if (showName && !mine) Text(m.getString("fromName"), style = MaterialTheme.typography.labelMedium, color = cs.secondary, fontWeight = FontWeight.Bold)
+                        if (m.optBoolean("fwd")) Text("↪ Forwarded", style = MaterialTheme.typography.labelSmall, color = (if (mine) cs.onPrimary else cs.onSurface).copy(alpha = 0.6f))
                         Text(m.getString("text"), color = if (mine) cs.onPrimary else cs.onSurface)
                     }
                 }
@@ -256,6 +277,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     Incoming.share?.let { sh -> ShareScreen(sh, { group = it; dm = null; Incoming.share = null }) { Incoming.share = null }; return }
     Incoming.open?.let { op -> OpenAudioScreen(op, { group = it; dm = null; Incoming.open = null }) { Incoming.open = null }; return }
     val g = group; val d = dm; val v = Net.ver
+    HighSpeedPrompt()
     Mesh.call?.let { CallOverlay(it); return }          // a call takes the whole screen while it rings / runs
     Scaffold(containerColor = MaterialTheme.colorScheme.background, bottomBar = {
         if (g == null && d == null) NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
@@ -283,6 +305,8 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
                         "media" -> AudioTab({ group = it }) { extra = null }
                         "calls" -> CallsScreen { extra = null }
                         "friends" -> FriendsTab({ dm = it }) { extra = null }
+                        "fast" -> HighSpeedScreen { extra = null }
+                        "audio" -> AudioEditorScreen { extra = null }
                         else -> ExtrasTab { extra = it }
                     }
                     else -> MeTab()
@@ -407,7 +431,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     val mem = Net.members(gid)
     val pend = Net.pendingOffers.values.count { it.optString("g") == gid }
     Column(Modifier.fillMaxSize()) {
-        Header(g.getString("name"), "${mem.size} members · ${mem.keys.count { it != Net.myId && Net.near(it) }} nearby", back)
+        Header(g.getString("name"), "${mem.size} members · ${mem.keys.count { it != Net.myId && Net.online(it) }} nearby", back)
         TabRow(t, containerColor = Color.Transparent) { listOf("Chat", "Files", "Members", "Settings").forEachIndexed { i, s -> Tab(t == i, { t = i }, text = { Text(if (i == 1 && pend > 0) "$s ($pend)" else s) }) } }
         when (t) {
             0 -> { ChatList(Net.groupThread(gid), Modifier.weight(1f), true); InputBar("Message the group") { Net.sendGroupMsg(gid, it) } }
@@ -426,10 +450,10 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
                 items(mem.entries.toList()) { (id, n) ->
                     rv()
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Avatar(n, 42.dp, Net.near(id)); Spacer(Modifier.width(12.dp))
+                        Avatar(n, 42.dp, Net.online(id)); Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(if (id == Net.myId) "$n (you)" else n, fontWeight = FontWeight.SemiBold)
-                            Text(if (Net.near(id)) "Nearby" else "Away", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(Net.where(id), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         if (id != Net.myId && !Net.friends.containsKey(id)) IconButton({ Net.addFriend(id, n) }) { Icon(Icons.Filled.PersonAdd, "Add friend") }
                         if (id != Net.myId && Net.near(id)) IconButton({ Net.shareHistory(id) }) { Icon(Icons.Filled.History, "Share my history") }
@@ -482,7 +506,7 @@ fun openFile(ctx: Context, path: String) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(if (out) Icons.Filled.Upload else Icons.Filled.Download, null, tint = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(10.dp))
                     Text(x.optString("name"), Modifier.weight(1f), maxLines = 1, fontWeight = FontWeight.SemiBold)
-                    Text(when (state) { "done" -> "Done"; "failed" -> "Failed"; else -> "$pct%" }, style = MaterialTheme.typography.labelMedium,
+                    Text(when (state) { "done" -> "Done"; "failed" -> "Failed"; else -> "$pct%" } + x.optString("note").let { if (it.isEmpty()) "" else " · $it" }, style = MaterialTheme.typography.labelMedium,
                         color = if (state == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (state == "active") LinearProgressIndicator(progress = { pct / 100f }, Modifier.fillMaxWidth().padding(top = 8.dp))
@@ -511,14 +535,14 @@ fun openFile(ctx: Context, path: String) {
             if (Net.posts.isEmpty()) item { Empty(Icons.AutoMirrored.Filled.Article, "No posts yet", "Posts from people you meet will collect here, even after they leave.") }
             items(Net.posts.values.sortedByDescending { it.getLong("t") }, key = { it.getString("id") }) { p ->
                 rv()
-                val by = p.getString("by"); val near = Net.near(by); val liked = Net.liked(p); val lc = Net.likeCount(p)
+                val by = p.getString("by"); val near = Net.online(by); val liked = Net.liked(p); val lc = Net.likeCount(p)
                 Panel(Modifier.fillMaxWidth().padding(top = 10.dp)) {
                     Column(Modifier.padding(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Avatar(p.getString("byName"), 40.dp, near); Spacer(Modifier.width(10.dp))
                             Column {
                                 Text(p.getString("byName"), fontWeight = FontWeight.Bold)
-                                Text("${ago(p.getLong("t"))} · ${if (near) "nearby" else "not nearby"}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                                Text("${ago(p.getLong("t"))} · ${if (near) "connected" else "away"}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                             }
                         }
                         Text(p.getString("text"), Modifier.padding(top = 10.dp, bottom = 6.dp), style = MaterialTheme.typography.bodyLarge)
@@ -549,7 +573,7 @@ fun openFile(ctx: Context, path: String) {
 @Composable fun PersonRow(id: String, name: String, sub: String, onClick: (() -> Unit)?, trailing: @Composable RowScope.() -> Unit = {}) {
     rv()
     Row(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable { onClick() } else Modifier).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Avatar(name, 46.dp, Net.near(id)); Spacer(Modifier.width(12.dp))
+        Avatar(name, 46.dp, Net.online(id)); Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(name, fontWeight = FontWeight.SemiBold, maxLines = 1)
             Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
@@ -562,12 +586,12 @@ fun openFile(ctx: Context, path: String) {
     val v = Net.ver
     val nearby = Net.peers.values.map { it.substringBefore('|') to it.substringAfter('|') }.filter { !Net.friends.containsKey(it.first) }
     Column(Modifier.fillMaxSize()) {
-        Header("Friends", "${Net.friends.keys.count { Net.near(it) }} in range", back) { NearbyChip(); Spacer(Modifier.width(8.dp)) }
+        Header("Friends", "${Net.friends.keys.count { Net.online(it) }} in range", back) { NearbyChip(); Spacer(Modifier.width(8.dp)) }
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp)) {
         val _lv = Net.ver
             if (Net.friends.isEmpty()) item { Empty(Icons.Filled.People, "No friends yet", "Add people from the list below, a group or a post. You'll get a notification when they're in range.") }
             items(Net.friends.entries.toList()) { (id, n) ->
-                PersonRow(id, n, if (Net.near(id)) "In range" else if (Mesh.canReach(id)) "Reachable through others" else "Away", { open(id) }) {
+                PersonRow(id, n, Net.where(id), { open(id) }) {
                     CallButton(id, n)
                     IconButton({ open(id) }) { Icon(Icons.AutoMirrored.Filled.Send, "Message") }
                     IconButton({ Net.removeFriend(id) }) { Icon(Icons.Filled.Close, "Remove") }
@@ -606,15 +630,15 @@ fun openFile(ctx: Context, path: String) {
                 PersonRow(id, n, last.getString("text"), { open(id) }) { Text(ago(last.getLong("t")), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
             if (others.isNotEmpty()) item { Section("Start a chat") }
-            items(others) { (id, n) -> PersonRow(id, n, if (Net.near(id)) "Nearby" else "Away", { open(id) }) }
+            items(others) { (id, n) -> PersonRow(id, n, Net.where(id), { open(id) }) }
         }
     }
 }
 
 @Composable fun DmScreen(uid: String, back: () -> Unit) {
-    val v = Net.ver; val near = Net.near(uid); val n = Net.knownUsers()[uid] ?: "Unknown"
+    val v = Net.ver; val near = Net.online(uid); val n = Net.knownUsers()[uid] ?: "Unknown"
     Column(Modifier.fillMaxSize()) {
-        Header(n, if (near) "Nearby" else if (Mesh.canReach(uid)) "Reachable through others" else "Away", back) { CallButton(uid, n); Avatar(n, 38.dp, near); Spacer(Modifier.width(8.dp)) }
+        Header(n, Net.where(uid), back) { CallButton(uid, n); Avatar(n, 38.dp, near); Spacer(Modifier.width(8.dp)) }
         if (!near) Surface(Modifier.fillMaxWidth().padding(horizontal = 12.dp), shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.secondaryContainer) {
             Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.Schedule, null, tint = MaterialTheme.colorScheme.onSecondaryContainer); Spacer(Modifier.width(8.dp))
@@ -752,9 +776,12 @@ fun openFile(ctx: Context, path: String) {
 }
 
 @Composable fun AudioRoom(gid: String, back: () -> Unit) {
-    val v = Net.ver; val cs = MaterialTheme.colorScheme
+    val cs = MaterialTheme.colorScheme
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) { while (true) { delay(250); tick++ } }
+    // Read both here: the whole room is rebuilt on every change AND four times a second, so nothing on it can stay stale
+    // (people leaving, countdowns, buffering and playback progress change without any announcement).
+    val v = Net.ver; val liveTick = tick
     var here by remember { mutableStateOf(true) }
     var low by remember { mutableStateOf(false) }
     var leaveDlg by remember { mutableStateOf(false) }
@@ -767,7 +794,7 @@ fun openFile(ctx: Context, path: String) {
     Column(Modifier.fillMaxSize()) {
         Header(g.getString("name"), "${others.size + 1} here now", back)
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
-            val _lv = Net.ver
+            val _lv = Net.ver; val _lt = liveTick
             item {
                 Panel(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp)) {
@@ -791,7 +818,7 @@ fun openFile(ctx: Context, path: String) {
                 Text("The first part (10% or 1 MB) is sent to everyone first. When every device has it, a start time at least 15 seconds away is set, and the rest streams in while it plays.",
                     style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
             }
-            if (cur != null) item { AudioCard(cur, tick) }
+            if (cur != null) item { AudioCard(cur, liveTick) }
             item { Transfers() }
             item {
                 OutlinedButton({ leaveDlg = true }, Modifier.fillMaxWidth().padding(top = 20.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.error)) {
@@ -803,6 +830,8 @@ fun openFile(ctx: Context, path: String) {
         }
     }
 }
+
+private fun mmss(ms: Long): String { val s = ms / 1000; return "%d:%02d".format(s / 60, s % 60) }
 
 @Composable fun AudioCard(au: JSONObject, tick: Int) {
     val cs = MaterialTheme.colorScheme; val fid = au.getString("fid"); val state = au.optString("state"); val mine = au.optBoolean("mine")
@@ -832,6 +861,16 @@ fun openFile(ctx: Context, path: String) {
                 else -> "Playing"
             }
             Text(heading, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = if (state == "error") cs.error else cs.primary)
+            val dur = Net.durationMs(au)
+            if (dur > 0 && (state == "playing" || state == "done" || (state == "scheduled" && left <= 0))) {   // live playback position
+                val el = if (state == "done") dur else (System.currentTimeMillis() - Net.startLocal(au)).coerceIn(0L, dur)
+                LinearProgressIndicator(progress = { el / dur.toFloat() }, Modifier.fillMaxWidth().padding(top = 10.dp))
+                Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                    Text(mmss(el), style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant); Spacer(Modifier.weight(1f))
+                    Text(mmss(dur), style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+                }
+            }
+            if (!mine && state == "receiving") LinearProgressIndicator(progress = { au.optInt("pct") / 100f }, Modifier.fillMaxWidth().padding(top = 10.dp))
             if (mine && state == "sending") {
                 val targets = Net.auTargets[fid].orEmpty(); val acks = Net.auAcks[fid].orEmpty()
                 val ready = targets.keys.count { it in acks }
@@ -967,7 +1006,9 @@ fun openFile(ctx: Context, path: String) {
     val entries = listOf(
         Triple("media", "Media group", "Play audio or a video's sound on everyone's device at once") to Icons.Filled.MusicNote,
         Triple("calls", "Calls", if (reach > 0) "$reach ${if (reach == 1) "person" else "people"} you can call right now" else "Talk to anyone connected, even through other people") to Icons.Filled.Call,
-        Triple("friends", "Friends", "${Net.friends.size} friend${if (Net.friends.size == 1) "" else "s"} · ${Net.friends.keys.count { Net.near(it) }} in range") to Icons.Filled.People)
+        Triple("fast", "High speed transfer", "Send big files straight to another phone over Wi-Fi") to Icons.Filled.Bolt,
+        Triple("audio", "Audio editor", "Turn a video into an audio file") to Icons.Filled.ContentCut,
+        Triple("friends", "Friends", "${Net.friends.size} friend${if (Net.friends.size == 1) "" else "s"} · ${Net.friends.keys.count { Net.online(it) }} in range") to Icons.Filled.People)
     Column(Modifier.fillMaxSize()) {
         Header("Extras", "More things you can do with Network")
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
@@ -987,4 +1028,16 @@ fun openFile(ctx: Context, path: String) {
             }
         }
     }
+}
+
+/** Where to forward a message: joined groups first, then people. */
+@Composable fun ForwardDialog(text: String, close: () -> Unit) {
+    val groups = Net.groups.values.filter { it.getString("id") in Net.joined && it.optString("type") != "audio" }
+    val people = Net.knownUsers().entries.toList()
+    AlertDialog(onDismissRequest = close, confirmButton = { TextButton(close) { Text("Cancel") } }, title = { Text("Forward to") },
+        text = { LazyColumn(Modifier.heightIn(max = 360.dp)) {
+            items(groups) { g -> Text("# " + g.getString("name"), Modifier.fillMaxWidth().clickable { Net.sendGroupMsg(g.getString("id"), text, true); close() }.padding(vertical = 12.dp)) }
+            items(people) { (id, n) -> Text(n, Modifier.fillMaxWidth().clickable { Net.sendDm(id, text, true); close() }.padding(vertical = 12.dp)) }
+            if (groups.isEmpty() && people.isEmpty()) item { Text("Nobody to forward to yet") }
+        } })
 }

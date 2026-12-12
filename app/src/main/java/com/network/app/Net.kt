@@ -171,7 +171,7 @@ object Net : LanHost, MeshHost {
     // Watchdog: retries advertising / searching only if they failed, and refreshes the search every 2 minutes so people are re-found.
     // (It used to stop and restart the search every 30 s, which cut off searches that were working.)
     private val tick = object : Runnable { override fun run() {
-        if (radios && btOn()) {
+        if (radios && btOn() && !Lan.quiet) {
             if (!advOk) startAdv()
             if (!discOk || ++ticks % 4 == 0) { try { cc.stopDiscovery() } catch (_: Exception) {}; startDisc() }
         }
@@ -183,6 +183,7 @@ object Net : LanHost, MeshHost {
             .addOnFailureListener { if (already(it, ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING)) advOk = true else { advOk = false; status = "Can't be found: ${it.message}"; NLog.add("Bluetooth: advertising FAILED: ${it.message}"); ver++ } }
     }
     private fun startDisc() {
+        if (Lan.quiet) return
         cc.startDiscovery(SID, discCb, DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build())
             .addOnSuccessListener { discOk = true; NLog.add("Bluetooth: searching started") }
             .addOnFailureListener {
@@ -219,13 +220,20 @@ object Net : LanHost, MeshHost {
         override fun onConnectionInitiated(id: String, i: ConnectionInfo) { pendingConn[id] = i.endpointName; NLog.add("Bluetooth: connection started with ${i.endpointName}"); cc.acceptConnection(id, payCb) }
         override fun onConnectionResult(id: String, r: ConnectionResolution) {
             val nm = pendingConn.remove(id)
-            if (r.status.isSuccess) { NLog.add("Bluetooth: connected to $nm"); peers[id] = nm ?: "?|?"; status = "Connected to ${peers.size} device(s)"; onConnected(id); touch() }
+            if (r.status.isSuccess) { NLog.add("Bluetooth: connected to $nm"); peers[id] = nm ?: "?|?"; status = "Connected to ${peers.size} device(s)"; Mesh.linksChanged(); onConnected(id); touch() }
             else { status = "Connection failed (${r.status.statusCode})"; NLog.add("Bluetooth: connection failed, code ${r.status.statusCode}"); ver++; retry(id) }
         }
-        override fun onDisconnected(id: String) { NLog.add("Bluetooth: disconnected ${peers[id]}"); peers.remove(id); pendingConn.remove(id); touch() }
+        override fun onDisconnected(id: String) { NLog.add("Bluetooth: disconnected ${peers[id]}"); peers.remove(id); pendingConn.remove(id); Mesh.linksChanged(); touch() }
     }
     fun peerEp(deviceId: String) = peers.entries.firstOrNull { it.value.startsWith("$deviceId|") }?.key
     fun near(deviceId: String) = deviceId == myId || peerEp(deviceId) != null
+    /** Connected in any way, directly or through other devices. */
+    fun online(deviceId: String) = near(deviceId) || Mesh.reachable().containsKey(deviceId)
+    fun where(deviceId: String): String {
+        if (near(deviceId)) return "Connected"
+        val hops = Mesh.reachable()[deviceId]?.second ?: return "Away"
+        return "Connected through ${maxOf(1, hops - 1)} other${if (hops > 2) "s" else ""}"
+    }
     private fun send(id: String, o: JSONObject) {
         if (id.startsWith("lan:")) Lan.sendJson(id, o) else cc.sendPayload(id, Payload.fromBytes(o.toString().toByteArray()))
     }
@@ -337,15 +345,17 @@ object Net : LanHost, MeshHost {
     }
 
     // ---------- messages ----------
-    fun sendGroupMsg(gid: String, text: String) {
+    fun sendGroupMsg(gid: String, text: String, fwd: Boolean = false) {
         val m = JSONObject().put("id", UUID.randomUUID().toString()).put("g", gid).put("from", myId).put("fromName", myName)
             .put("text", text).put("t", System.currentTimeMillis())
+        if (fwd) m.put("fwd", true)
         msgs[m.getString("id")] = m; bcast(w("m", m)); touch()
     }
     /** Private message; kept and delivered later if the person is out of range. */
-    fun sendDm(to: String, text: String) {
+    fun sendDm(to: String, text: String, fwd: Boolean = false) {
         val m = JSONObject().put("id", UUID.randomUUID().toString()).put("to", to).put("from", myId).put("fromName", myName)
             .put("text", text).put("t", System.currentTimeMillis()).put("sent", false)
+        if (fwd) m.put("fwd", true)
         msgs[m.getString("id")] = m
         val ep = peerEp(to)
         if (ep != null) { send(ep, w("m", m)); m.put("sent", true) }
@@ -373,6 +383,7 @@ object Net : LanHost, MeshHost {
         posts.values.forEach { r[it.getString("by")] = it.getString("byName") }
         msgs.values.forEach { if (it.optString("to") == myId) r[it.getString("from")] = it.getString("fromName") }
         peers.values.forEach { r[it.substringBefore('|')] = it.substringAfter('|') }   // freshest names win
+        Mesh.reachable().forEach { (id, p) -> r[id] = p.first }
         r.remove(myId); return r
     }
 
@@ -568,8 +579,8 @@ object Net : LanHost, MeshHost {
     fun rootAccess(): Boolean = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
         else Build.VERSION.SDK_INT <= 28 && app.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
     /** Copies a received file into a folder people can browse. Returns the display path, or "" if it couldn't. */
-    private fun publicCopy(src: File, name: String, g: String): String {
-        val sub = if (g.isEmpty()) "Shared" else groupPath(g)
+    fun publicCopy(src: File, name: String, g: String, folder: String? = null): String {
+        val sub = folder ?: if (g.isEmpty()) "Shared" else groupPath(g)
         val fname = safe(name)
         try {
             if (rootAccess()) {
@@ -767,6 +778,8 @@ object Net : LanHost, MeshHost {
         return presence[g]?.filter { it.key != myId && now - it.value.second < 15_000 }?.mapValues { it.value.first } ?: emptyMap()
     }
     fun startLocal(au: JSONObject): Long { val by = au.optString("by"); return au.optLong("at") - (if (by == myId) 0L else auOff[by] ?: 0L) }
+    /** Length of a session in ms (0 while it is not known yet). */
+    fun durationMs(au: JSONObject): Long { val r = au.optInt("rate"); val t = au.optInt("total"); return if (r <= 0 || t <= 0) 0L else t.toLong() * Adpcm.S * 1000L / r }
     fun syncInfo(by: String): String = auRtt[by]?.let { "Clock synced (±${it / 2 + 1} ms)" } ?: "Syncing clock…"
 
     private fun syncWith(sender: String, rounds: Int) {
@@ -793,6 +806,7 @@ object Net : LanHost, MeshHost {
                     streams[fid] = st; streamsBySid[st.sid] = st; hdrs[fid] = o
                     aus[fid] = JSONObject().put("fid", fid).put("g", g).put("name", o.getString("name")).put("by", o.getString("by")).put("byName", o.optString("byName"))
                         .put("mine", false).put("video", o.optBoolean("video")).put("state", "receiving").put("at", 0L).put("pct", 0)
+                        .put("rate", o.getInt("rate")).put("total", o.getInt("total"))
                     syncWith(o.getString("by"), 8); ver++
                 }
                 bcast(o, from)
@@ -857,7 +871,7 @@ object Net : LanHost, MeshHost {
         val au = aus[fid] ?: return
         val hdr = JSONObject().put("k", "as").put("fid", fid).put("g", gid).put("name", au.getString("name")).put("by", myId).put("byName", myName)
             .put("rate", st.rate).put("ch", st.ch).put("total", st.total).put("head", st.head).put("video", au.optBoolean("video"))
-        hdrs[fid] = hdr; au.put("state", "sending").put("total", st.total).put("head", st.head)
+        hdrs[fid] = hdr; au.put("state", "sending").put("total", st.total).put("head", st.head).put("rate", st.rate)
         flood(hdr); pump(fid, st); ver++
     }
     /** Pushes packets to directly connected members: the first part at full speed, the rest at about twice real time. */
@@ -1054,13 +1068,15 @@ object Net : LanHost, MeshHost {
     // ---- local-network (Wi-Fi / PC) file transfer ----
     override val tmpDir: File get() = File(app.cacheDir, "lan").apply { mkdirs() }
     override fun runMain(r: () -> Unit) { h.post { r() } }
-    override fun lanUp(link: String, who: String) { peers[link] = who; status = "Connected to ${peers.size} device(s)"; onConnected(link); touch() }
-    override fun lanDown(link: String) { peers.remove(link); touch() }
+    override fun lanUp(link: String, who: String) { peers[link] = who; status = "Connected to ${peers.size} device(s)"; Mesh.linksChanged(); onConnected(link); touch() }
+    override fun lanDown(link: String) { peers.remove(link); Mesh.linksChanged(); touch() }
     override fun lanJson(link: String, o: JSONObject) { try { handle(link, o) } catch (_: Exception) {} }
     override fun lanProgress(pid: Long, bytes: Long) {
         xfers[pid]?.let { x -> val t = x.optLong("total"); x.put("done", bytes); if (t > 0) x.put("pct", (bytes * 100 / t).toInt()); ver++ }
     }
     override fun lanBin(link: String, data: ByteArray) { handleBin(link, data) }
+    override fun lanVoice(link: String, data: ByteArray) { Mesh.handleBin(link, data) }
+    override fun linkScore(link: String) = when { !link.startsWith("lan:") -> 1; Lan.via(link) == "Wi-Fi" -> 2; else -> 0 }
     fun connectIp(ip: String) { Lan.connectTo(ip.trim()) }
     private fun sendFileLan(ep: String, fid: String, f: File) {
         val pid = Math.abs(UUID.randomUUID().mostSignificantBits)
@@ -1093,6 +1109,10 @@ object Net : LanHost, MeshHost {
             h.post { completeFile(pid, off, dst, ok) }
         }.start()
     }
+    fun addReceived(fid: String, name: String, path: String, from: String, pub: String) {
+        received.add(JSONObject().put("fid", fid).put("name", name).put("path", path).put("from", from).put("g", "").put("pub", pub))
+        log("Received file \"$name\""); touch()
+    }
     fun clearXfers() { xfers.entries.removeAll { it.value.optString("state") != "active" }; ver++ }
 
     // ---------- mesh + calls (see Mesh.kt) ----------
@@ -1101,6 +1121,23 @@ object Net : LanHost, MeshHost {
     override fun meshSendBin(link: String, b: ByteArray) = sendBin(link, b)
     override fun meshLater(ms: Long, r: () -> Unit) = postLater(ms, r)
     override fun meshChanged() { ver++ }
+    private var voiceBusy = false
+    private var wake: android.os.PowerManager.WakeLock? = null
+    override fun meshBusy(on: Boolean) { voiceBusy = on; updateQuiet() }
+    /** Calls and high speed transfers: stop searching (it steals radio time) and keep the CPU awake with the screen off. */
+    fun updateQuiet() {
+        val on = voiceBusy || HighSpeed.busy
+        if (on == Lan.quiet) return
+        Lan.quiet = on
+        try {
+            if (wake == null) wake = app.getSystemService(android.os.PowerManager::class.java).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "network:live").apply { setReferenceCounted(false) }
+            if (on) wake?.acquire(2 * 60 * 60_000L) else wake?.release()
+        } catch (_: Exception) {}
+        if (on) {
+            try { cc.stopDiscovery() } catch (_: Exception) {}
+            try { app.getSystemService(BluetoothManager::class.java)?.adapter?.cancelDiscovery() } catch (_: SecurityException) {}
+        } else if (radios && btOn()) startDisc()
+    }
     override fun meshSave() { save() }
     override fun meshData(src: String, o: JSONObject) {
         when (o.optString("k")) {
@@ -1108,6 +1145,7 @@ object Net : LanHost, MeshHost {
                 val m = o.getJSONObject("d")
                 if (m.optString("g").isEmpty() && m.optString("to") == myId) { handle(src, o); Mesh.sendData(src, JSONObject().put("k", "mack").put("id", m.getString("id"))) }
             }
+            "hs" -> HighSpeed.onData(src, o)
             "mack" -> msgs[o.getString("id")]?.let { if (!it.optBoolean("sent")) { it.put("sent", true); touch() } }
         }
     }

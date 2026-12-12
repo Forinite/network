@@ -1,0 +1,291 @@
+package com.network.app
+
+import android.annotation.SuppressLint
+import android.net.Uri
+import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.UUID
+import kotlin.random.Random
+
+/**
+ * High speed transfer, phone to phone. The offer and the answer travel over the mesh; the files travel over one direct TCP connection.
+ * The sender opens a private Wi-Fi Direct group (5 GHz where the phone allows it, Android 10+) and the receiver joins it with the
+ * name and password from the offer. If that isn't possible, a shared Wi-Fi / hotspot is used instead.
+ */
+@SuppressLint("MissingPermission")
+object HighSpeed {
+    @Volatile var busy = false
+        private set
+    var status by mutableStateOf("")
+    class Offer(val from: String, val name: String, val sid: String, val files: Int, val bytes: Long)
+    var offer by mutableStateOf<Offer?>(null)
+    private class Item(val uri: Uri, val name: String, val size: Long)
+    private var items = listOf<Item>()
+    private var sid = ""
+    private var peer = ""
+    private var sending = false
+    private var started = false
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var socket: Socket? = null
+    @Volatile private var inOurGroup = false
+    private var mgr: WifiP2pManager? = null
+    private var ch: WifiP2pManager.Channel? = null
+    private val h = Handler(Looper.getMainLooper())
+
+    private fun tell(to: String, op: String, s: String, extra: JSONObject = JSONObject()) = Mesh.sendData(to, extra.put("k", "hs").put("op", op).put("sid", s))
+    private fun begin(s: String, who: String, isSender: Boolean) { sid = s; peer = who; sending = isSender; started = false; busy = true; Net.updateQuiet(); Net.ver++ }
+    private fun timeout(s: String, ms: Long, why: String) = h.postDelayed({ if (busy && sid == s && !started) finish(s, why) }, ms)
+
+    fun send(to: String, uris: List<Uri>) {
+        if (busy) { status = "A transfer is already running"; return }
+        val list = uris.mapNotNull { u ->
+            try {
+                var name = "file"
+                Net.app.contentResolver.query(u, null, null, null, null)?.use { if (it.moveToFirst()) name = it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) }
+                val size = Net.app.contentResolver.openFileDescriptor(u, "r")!!.use { it.statSize }
+                if (size < 0) null else Item(u, name, size)
+            } catch (_: Exception) { null }
+        }
+        if (list.isEmpty()) { status = "Couldn't read those files"; return }
+        val s = UUID.randomUUID().toString().take(8)
+        items = list; begin(s, to, true)
+        if (!tell(to, "offer", s, JSONObject().put("name", Net.myName).put("n", list.size).put("bytes", list.sumOf { it.size }))) { finish(s, "That device isn't connected"); return }
+        status = "Waiting for them to accept…"
+        timeout(s, 60_000, "No answer. The other phone needs this version of Network")
+    }
+
+    /** A "hs" message from the mesh (main thread). */
+    fun onData(src: String, o: JSONObject) {
+        val s = o.optString("sid"); val op = o.optString("op")
+        if (op == "offer") {
+            if (busy || offer != null) { tell(src, "no", s); return }
+            val of = Offer(src, o.optString("name", "Someone"), s, o.optInt("n"), o.optLong("bytes"))
+            offer = of; Net.notify("High speed transfer", "${of.name} wants to send you ${of.files} file(s). Open Network to accept")
+            h.postDelayed({ if (offer === of) offer = null }, 58_000)
+            return
+        }
+        if (op == "stop" && offer?.sid == s) { offer = null; return }
+        if (!busy || s != sid || src != peer) return
+        when (op) {
+            "no" -> finish(s, "They declined or are busy", false)
+            "stop" -> finish(s, "The other side cancelled", false)
+            "yes" -> if (sending && !started) { started = true; status = "Setting up a direct link…"; host(s) }
+            "go" -> if (!sending && !started) { started = true; status = "Connecting…"; Thread { receive(s, o) }.start() }
+        }
+    }
+    fun accept() {
+        val of = offer ?: return; offer = null
+        if (busy) return
+        begin(of.sid, of.from, false); status = "Waiting for the sender…"
+        tell(of.from, "yes", of.sid); timeout(of.sid, 45_000, "The sender didn't start")
+    }
+    fun decline() { offer?.let { tell(it.from, "no", it.sid) }; offer = null }
+    fun cancel() = finish(sid, "Cancelled")
+
+    private fun finish(s: String, msg: String, notifyPeer: Boolean = true) {
+        if (!busy || s != sid) return
+        busy = false; status = msg
+        if (notifyPeer && msg != DONE) tell(peer, "stop", s)
+        try { server?.close() } catch (_: Exception) {}; try { socket?.close() } catch (_: Exception) {}; server = null; socket = null
+        if (inOurGroup) { inOurGroup = false; try { mgr?.removeGroup(ch, null) } catch (_: Exception) {} }
+        Net.updateQuiet(); Net.ver++
+    }
+    private const val DONE = "Transfer complete"
+
+    private fun p2p(): Boolean {
+        if (Build.VERSION.SDK_INT < 29 || !WifiDirect.permitted(Net.app) || !wifiOn(Net.app)) return false
+        if (mgr == null) mgr = Net.app.getSystemService(WifiP2pManager::class.java)
+        if (ch == null) ch = mgr?.initialize(Net.app, Looper.getMainLooper(), null)
+        return ch != null
+    }
+    private fun action(ok: () -> Unit, fail: () -> Unit) = object : WifiP2pManager.ActionListener {
+        override fun onSuccess() = ok()
+        override fun onFailure(reason: Int) = fail()
+    }
+
+    /** Sender: make the group (unless this phone is already in one, which is left alone), then tell the receiver where to connect. */
+    private fun host(s: String) {
+        if (!p2p()) { serve(s, "", ""); return }
+        val name = "DIRECT-nw-" + Random.nextInt(1000, 9999); val pass = UUID.randomUUID().toString().replace("-", "").take(16)
+        mgr!!.requestGroupInfo(ch) { g ->
+            if (!busy || sid != s) return@requestGroupInfo
+            if (g != null) { serve(s, "", ""); return@requestGroupInfo }
+            fun create(band: Int, next: () -> Unit) {
+                if (!busy || sid != s || Build.VERSION.SDK_INT < 29) return
+                val cfg = WifiP2pConfig.Builder().setNetworkName(name).setPassphrase(pass).setGroupOperatingBand(band).enablePersistentMode(false).build()
+                mgr!!.createGroup(ch!!, cfg, action({
+                    if (busy && sid == s) { inOurGroup = true; h.postDelayed({ serve(s, name, pass) }, 1200) } else mgr?.removeGroup(ch, null)
+                }, next))
+            }
+            val go = { create(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ) { create(WifiP2pConfig.GROUP_OWNER_BAND_AUTO) { serve(s, "", "") } } }
+            mgr!!.stopPeerDiscovery(ch, action({ go() }, { go() }))
+        }
+    }
+
+    private fun addresses(): List<String> = try {
+        NetworkInterface.getNetworkInterfaces().toList().filter { n -> n.isUp && !n.isLoopback && listOf("rmnet", "ccmni", "tun", "ppp", "dummy").none { n.name.startsWith(it) } }
+            .flatMap { it.inetAddresses.toList() }.filter { it is Inet4Address && it.isSiteLocalAddress }.map { it.hostAddress!! }
+    } catch (_: Exception) { emptyList() }
+
+    private fun serve(s: String, ssid: String, pass: String) {
+        if (!busy || sid != s) return
+        val list = items
+        val ss = try { ServerSocket(0) } catch (_: Exception) { finish(s, "Couldn't open a connection"); return }
+        server = ss
+        val token = UUID.randomUUID().toString()
+        tell(peer, "go", s, JSONObject().put("port", ss.localPort).put("token", token).put("ssid", ssid).put("pass", pass).put("ips", JSONArray(addresses())))
+        Thread {
+            try {
+                ss.soTimeout = 60_000
+                val c = ss.accept(); socket = c; c.soTimeout = 30_000; c.sendBufferSize = 1 shl 20
+                val din = DataInputStream(c.getInputStream()); val out = DataOutputStream(c.getOutputStream())
+                if (din.readUTF() != token) throw SecurityException()
+                out.writeInt(list.size)
+                val buf = ByteArray(1 shl 19)
+                for (it in list) {
+                    out.writeUTF(it.name); out.writeLong(it.size)
+                    val m = Meter(it.name, it.size, true)
+                    try {
+                        Net.app.contentResolver.openInputStream(it.uri)!!.use { i ->
+                            var left = it.size
+                            while (left > 0) { val n = i.read(buf, 0, minOf(left, buf.size.toLong()).toInt()); if (n < 0) throw java.io.EOFException(); out.write(buf, 0, n); left -= n; m.add(n) }
+                        }
+                        out.flush(); m.end(true)
+                    } catch (e: Exception) { m.end(false); throw e }
+                }
+                din.readByte()                  // the receiver has everything
+                h.post { finish(s, DONE) }
+            } catch (_: Exception) { h.post { finish(s, "Transfer failed. Keep the phones close with Wi-Fi on") } }
+        }.start()
+    }
+
+    private fun dial(ip: String, port: Int): Socket? {
+        val c = Socket()
+        return try { c.receiveBufferSize = 1 shl 20; c.connect(InetSocketAddress(ip, port), 1500); c } catch (_: Exception) { c.close(); null }
+    }
+
+    private fun receive(s: String, o: JSONObject) {
+        val port = o.getInt("port"); val ssid = o.optString("ssid")
+        var c: Socket? = null
+        if (ssid.isNotEmpty()) h.post {
+            if (busy && sid == s && p2p() && Build.VERSION.SDK_INT >= 29) {
+                val cfg = WifiP2pConfig.Builder().setNetworkName(ssid).setPassphrase(o.getString("pass")).enablePersistentMode(false).build()
+                mgr!!.connect(ch!!, cfg, action({ inOurGroup = true }, {}))
+            }
+        }
+        if (ssid.isNotEmpty()) { var i = 0; while (c == null && i++ < 20 && busy && sid == s) { Thread.sleep(800); c = dial("192.168.49.1", port) } }
+        val ips = o.optJSONArray("ips")
+        if (c == null && ips != null) for (i in 0 until ips.length()) { c = dial(ips.getString(i), port); if (c != null) break }
+        var part: File? = null
+        try {
+            val sock = c ?: throw java.io.IOException()
+            if (!busy || sid != s) { sock.close(); return }
+            socket = sock; sock.soTimeout = 30_000
+            val din = DataInputStream(sock.getInputStream()); val out = DataOutputStream(sock.getOutputStream())
+            out.writeUTF(o.getString("token")); out.flush()
+            val count = din.readInt(); val buf = ByteArray(1 shl 19)
+            val got = ArrayList<Triple<String, String, File>>()
+            h.post { status = "Receiving…" }
+            repeat(count) {
+                val name = din.readUTF().replace('/', '_').replace('\\', '_').takeLast(120); val size = din.readLong()
+                val fid = UUID.randomUUID().toString().take(8)
+                val f = File(File(Net.app.filesDir, "in").apply { mkdirs() }, "${fid}_$name"); part = f
+                val m = Meter(name, size, false)
+                try {
+                    f.outputStream().use { os ->
+                        var left = size
+                        while (left > 0) { val n = din.read(buf, 0, minOf(left, buf.size.toLong()).toInt()); if (n < 0) throw java.io.EOFException(); os.write(buf, 0, n); left -= n; m.add(n) }
+                    }
+                } catch (e: Exception) { m.end(false); throw e }
+                m.end(true); part = null; got.add(Triple(fid, name, f))
+                // save each finished file even if a later one fails
+                Thread {
+                    val pub = Net.publicCopy(f, name, "")
+                    h.post { Net.addReceived(fid, name, f.absolutePath, "High speed transfer", pub) }
+                }.start()
+            }
+            out.writeByte(1); out.flush()
+            Thread.sleep(500)
+            h.post { Net.notify("High speed transfer", "Received ${got.size} file(s)"); finish(s, DONE) }
+        } catch (_: Exception) {
+            part?.delete()
+            h.post { finish(s, "Couldn't complete the transfer. Keep the phones close with Wi-Fi on") }
+        }
+    }
+
+    /** One row in the Transfers list, with live speed. Used from a single background thread. */
+    private class Meter(name: String, val total: Long, out: Boolean) {
+        private val x = JSONObject().put("name", name).put("out", out).put("total", total).put("done", 0L).put("state", "active").put("pct", 0)
+        private val t0 = System.currentTimeMillis()
+        private var done = 0L
+        private var shown = 0L
+        init { val id = Random.nextLong(); h.post { Net.xfers[id] = x; Net.ver++ } }
+        private fun update(state: String) {
+            val d = done; val speed = "%.1f MB/s".format(d / 1_048_576.0 / (maxOf(1L, System.currentTimeMillis() - t0) / 1000.0))
+            h.post { x.put("done", d).put("pct", if (total > 0) (d * 100 / total).toInt() else 100).put("note", speed).put("state", state); Net.ver++ }
+        }
+        fun add(n: Int) { done += n; val t = System.currentTimeMillis(); if (t - shown > 400) { shown = t; update("active") } }
+        fun end(ok: Boolean) = update(if (ok) "done" else "failed")
+    }
+}
+
+/** Accept / decline, shown wherever you are in the app. */
+@Composable fun HighSpeedPrompt() {
+    val o = HighSpeed.offer ?: return
+    AlertDialog(onDismissRequest = {}, title = { Text("High speed transfer") },
+        text = { Text("${o.name} wants to send you ${o.files} file(s), ${sizeText(o.bytes)}.") },
+        confirmButton = { TextButton({ HighSpeed.accept() }) { Text("Accept") } },
+        dismissButton = { TextButton({ HighSpeed.decline() }) { Text("Decline") } })
+}
+
+@Composable fun HighSpeedScreen(back: () -> Unit) {
+    val v = Net.ver; val cs = MaterialTheme.colorScheme
+    var to by remember { mutableStateOf("") }
+    val people = Mesh.reachable()
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us -> if (us.isNotEmpty()) HighSpeed.send(to, us) }
+    Column(Modifier.fillMaxSize()) {
+        Header("High speed transfer", "Direct phone to phone over Wi-Fi", back)
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+            Text("Turn Wi-Fi on for both phones and keep them close. No internet or router is needed.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            Section("Send to")
+            if (people.isEmpty()) Text("Nobody is connected yet")
+            people.forEach { (id, p) ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(to == id, { to = id }); Text(p.first)
+                }
+            }
+            Button({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth().padding(top = 12.dp), enabled = !HighSpeed.busy && to in people) {
+                Icon(Icons.Filled.Bolt, null); Spacer(Modifier.width(8.dp)); Text("Choose files and send")
+            }
+            if (HighSpeed.status.isNotEmpty()) Text(HighSpeed.status, Modifier.padding(top = 10.dp))
+            if (v >= 0 && HighSpeed.busy) OutlinedButton({ HighSpeed.cancel() }) { Text("Cancel") }
+            Transfers()
+        }
+    }
+}

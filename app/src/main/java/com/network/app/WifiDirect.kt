@@ -78,7 +78,7 @@ object WifiDirect {
                         val was = inGroup; inGroup = info?.groupFormed == true
                         if (inGroup != was) NLog.add(if (inGroup) "Wi-Fi Direct: connected (${if (info.isGroupOwner) "group owner" else "member"}, owner ${info.groupOwnerAddress?.hostAddress})" else "Wi-Fi Direct: group closed")
                         // members can always reach the owner: dial it straight away instead of waiting for a beacon or scan
-                        if (inGroup && !info.isGroupOwner) info.groupOwnerAddress?.hostAddress?.let { ip -> h.postDelayed({ Lan.connectTo(ip) }, 1500) }
+                        if (inGroup && !info.isGroupOwner && !HighSpeed.busy) info.groupOwnerAddress?.hostAddress?.let { ip -> h.postDelayed({ Lan.connectTo(ip) }, 1500) }
                     }
                 } else if (i.action == WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION) {
                     val on = i.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) == WifiP2pManager.WIFI_P2P_STATE_ENABLED
@@ -106,6 +106,7 @@ object WifiDirect {
     private fun tick() {
         val m = mgr ?: return; val c = ch ?: return
         if (!enabled) { state = "off in settings"; return }
+        if (Lan.quiet) return
         if (!advertised) {
             val rec = mapOf("id" to Net.myId, "name" to Net.myName.take(40))
             m.clearLocalServices(c, null)
@@ -125,7 +126,7 @@ object WifiDirect {
 
     /** The lower id invites; the other side waits (Android may ask that person to accept). */
     private fun maybeConnect(addr: String, id: String) {
-        if (!enabled || inGroup || Net.peers.isNotEmpty() || Net.myId > id) return
+        if (!enabled || Lan.quiet || inGroup || Net.peers.isNotEmpty() || Net.myId > id) return
         val t = System.currentTimeMillis(); if (t - (lastAsk[addr] ?: 0L) < 60_000) return; lastAsk[addr] = t
         val cfg = WifiP2pConfig().apply { deviceAddress = addr; groupOwnerIntent = 0 }
         NLog.add("Wi-Fi Direct: connecting to ${names[addr]?.substringAfter('|') ?: addr}")

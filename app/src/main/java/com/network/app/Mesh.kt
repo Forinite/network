@@ -27,6 +27,10 @@ interface MeshHost {
     fun callStateChanged(c: Mesh.Call?)
     /** A message that is not a call arrived through the mesh, addressed to this device (e.g. a private message from someone several hops away). */
     fun meshData(src: String, o: JSONObject) {}
+    /** Voice started / stopped passing through this device (own call or relaying): pause radio searching, keep the CPU awake. */
+    fun meshBusy(on: Boolean) {}
+    /** Higher = better link for voice, when two devices are linked in more than one way. */
+    fun linkScore(link: String): Int = 0
 }
 
 /** Microphone and speaker for a call: 16 kHz, mono, 16-bit. */
@@ -65,8 +69,13 @@ object Mesh {
     private var started = false
 
     // ---------------------------------------------------------------- presence and routing (main thread only)
-    class Peer(val id: String, var name: String, var via: String, var hops: Int, var seen: Long)
-    private val reach = HashMap<String, Peer>()
+    class Peer(val id: String, var name: String, @Volatile var via: String, var hops: Int, @Volatile var seen: Long)
+    private val reach = java.util.concurrent.ConcurrentHashMap<String, Peer>()
+    /** Copy of the live links that the voice threads may read. */
+    @Volatile private var links: Map<String, String> = emptyMap()
+    @Volatile private var lastVoice = 0L
+    private var wasBusy = false
+    private var lastReach = emptySet<String>()
     private val seenMid = LinkedHashSet<String>()
     private val seenVoice = LinkedHashSet<String>()
 
@@ -81,12 +90,22 @@ object Mesh {
         h.meshLater(1000) { watch() }
     }
 
-    private fun beat() {
-        if (host.myName.isNotBlank()) {
-            val mid = newMid()
-            flood(JSONObject().put("k", "mp").put("src", host.myId).put("name", host.myName).put("hops", 0).put("mid", mid), null)
-        }
-        host.meshLater(8000) { beat() }
+    private fun beat() { announce(); host.meshLater(8000) { beat() } }
+    private fun announce() {
+        if (host.myName.isBlank()) return
+        flood(JSONObject().put("k", "mp").put("src", host.myId).put("name", host.myName).put("hops", 0).put("mid", newMid()), null)
+    }
+    /** Call (on the main thread) whenever a link opens or closes. */
+    fun linksChanged() {
+        if (!started) return
+        val before = links.keys; links = HashMap(host.meshLinks())
+        if (links.keys.any { it !in before }) host.meshLater(400) { announce() }     // show up on the others without waiting 8 s
+        host.meshChanged()
+    }
+    private fun updateBusy() {
+        val c = call
+        val busy = (c != null && c.state != "ended") || now() - lastVoice < 4000
+        if (busy != wasBusy) { wasBusy = busy; host.meshBusy(busy) }
     }
     private fun newMid() = UUID.randomUUID().toString().take(12).also { fresh(it) }
     private fun fresh(mid: String): Boolean {
@@ -107,8 +126,8 @@ object Mesh {
 
     /** Link to use for [dst], or null if no route is known. */
     private fun nextHop(dst: String): String? {
-        val links = host.meshLinks()
-        links.entries.firstOrNull { it.value.substringBefore('|') == dst }?.let { return it.key }
+        val links = links
+        links.entries.filter { it.value.substringBefore('|') == dst }.maxByOrNull { host.linkScore(it.key) }?.let { return it.key }
         val p = reach[dst] ?: return null
         return if (links.containsKey(p.via) && now() - p.seen < 30_000) p.via else null
     }
@@ -125,6 +144,7 @@ object Mesh {
 
     /** Handles a mesh JSON message. Returns false if it isn't one. */
     fun handle(from: String, o: JSONObject): Boolean {
+        if (!links.containsKey(from)) links = HashMap(host.meshLinks())
         when (o.optString("k")) {
             "mp" -> {
                 if (!fresh(o.optString("mid"))) return true
@@ -161,7 +181,7 @@ object Mesh {
         sendTo(dst, JSONObject().put("t", "data").put("d", d)); return true
     }
 
-    /** Handles a binary voice packet. Returns false if it isn't one. */
+    /** Handles a binary voice packet (any thread). Returns false if it isn't one. */
     fun handleBin(from: String, b: ByteArray): Boolean {
         if (b.size < 13 || b[0] != VOICE) return false
         try {
@@ -170,13 +190,16 @@ object Mesh {
             val dst = String(ByteArray(bb.get().toInt() and 0xFF).also { bb.get(it) }, Charsets.UTF_8)
             val src = String(ByteArray(bb.get().toInt() and 0xFF).also { bb.get(it) }, Charsets.UTF_8)
             val key = "$src:$cid:$seq"                       // both sides of a call use the same call id and count from 0
-            if (!seenVoice.add(key)) return true
-            if (seenVoice.size > 600) seenVoice.remove(seenVoice.first())
+            synchronized(seenVoice) {
+                if (!seenVoice.add(key)) return true
+                if (seenVoice.size > 600) seenVoice.remove(seenVoice.first())
+            }
+            lastVoice = now()
             if (dst == host.myId) { val pl = ByteArray(bb.remaining()); bb.get(pl); onVoice(src, cid, seq, pl) }
             else if (ttl > 1) {
                 val c = b.copyOf(); c[1] = (ttl - 1).toByte()
                 val hop = nextHop(dst)
-                if (hop != null && hop != from) host.meshSendBin(hop, c) else host.meshLinks().keys.filter { it != from }.forEach { host.meshSendBin(it, c) }
+                if (hop != null && hop != from) host.meshSendBin(hop, c) else links.keys.filter { it != from }.forEach { host.meshSendBin(it, c) }
             }
         } catch (_: Exception) {}
         return true
@@ -246,7 +269,7 @@ object Mesh {
     private fun onVoice(src: String, cid: Int, seq: Int, block: ByteArray) {
         val c = call ?: return
         if (c.cid != cid || c.peer != src || c.state == "ended") return
-        if (c.outgoing && (c.state == "calling" || c.state == "ringing")) activate(c)   // their "accept" was lost: voice means they answered
+        if (c.outgoing && (c.state == "calling" || c.state == "ringing")) host.runMain { activate(c) }   // their "accept" was lost: voice means they answered
         if (c.state != "active") return
         c.lastHeard = now()
         synchronized(jb) { jb[seq] = block }
@@ -258,10 +281,10 @@ object Mesh {
         val audio = host.callAudio()
         Thread({ player(c, audio) }, "call-play").apply { isDaemon = true; start() }
         c.micOk = try {
-            audio.startMic { pcm -> if (call === c && c.state == "active") { val blk = Adpcm.encodeBlock(if (c.muted) ShortArray(FRAME) else pcm, 1); host.runMain { sendVoice(c, blk) } } }
+            audio.startMic { pcm -> if (call === c && c.state == "active") { val blk = Adpcm.encodeBlock(if (c.muted) ShortArray(FRAME) else pcm, 1); sendVoice(c, blk) } }          // sent straight from the mic thread: a busy screen can't delay the voice
         } catch (_: Exception) { false }
         if (!c.micOk) startSilence(c)          // keep the link alive so they still hear that we're here (and we hear them)
-        changed(c)
+        changed(c); updateBusy()
     }
     /** Without a microphone, still send silent blocks so the other side knows the call is alive. */
     private fun startSilence(c: Call) {
@@ -277,40 +300,49 @@ object Mesh {
         out.put(d.size.toByte()); out.put(d); out.put(s.size.toByte()); out.put(s); out.put(blk)
         val pkt = out.array()
         val hop = nextHop(c.peer)
-        if (hop != null) host.meshSendBin(hop, pkt) else host.meshLinks().keys.forEach { host.meshSendBin(it, pkt) }
+        if (hop != null) host.meshSendBin(hop, pkt) else links.keys.forEach { host.meshSendBin(it, pkt) }
     }
 
-    /** Plays what arrives, ~130 ms behind, filling gaps with silence and dropping old audio if delay builds up. */
+    /**
+     * Adaptive jitter buffer. Starts ~0.25 s behind. The links deliver late rather than lose, so when nothing has arrived in time it waits
+     * (and buffers a bit more next time) instead of skipping ahead and then throwing the late audio away. The delay shrinks again while
+     * the link stays good.
+     */
     private fun player(c: Call, audio: CallAudio) {
         val ok = try { audio.openSpeaker() } catch (_: Exception) { false }
         if (!ok) return
         try {
             audio.setLoud(c.loud)
-            var next = -1; var miss = 0
-            val silence = ShortArray(FRAME)
+            val blockMs = FRAME * 1000L / RATE
+            var next = -1; var target = 4; var filling = true
+            var until = 0L                       // when the audio already handed to the speaker runs out
+            var good = 0; var over = 0
+            var last: ShortArray? = null
+            fun out(p: ShortArray) { until = maxOf(now(), until) + blockMs; audio.play(p) }
             while (call === c && c.state == "active") {
-                var blk: ByteArray? = null
+                var blk: ByteArray? = null; var empty = false
                 synchronized(jb) {
-                    if (next < 0 && jb.size >= 2) next = jb.firstKey()
-                    if (next >= 0) {
-                        jb.headMap(next).clear()                                       // arrived too late
-                        if (jb.size > 8) { next = jb.lastKey() - 2; jb.headMap(next).clear() }   // too much delay: catch up
-                        blk = jb.remove(next)
+                    if (next >= 0) jb.headMap(next).clear()
+                    if (filling && jb.size >= target) { filling = false; next = jb.firstKey() }
+                    if (!filling) {
+                        if (jb.size > target + 12) { next = jb.lastKey() - target + 1; jb.headMap(next).clear() }   // far behind: jump
+                        blk = jb.remove(next); empty = jb.isEmpty()
                     }
                 }
-                if (next < 0) { Thread.sleep(15); continue }
-                if (blk == null) {                                                     // give a late packet a moment
-                    var w = 0
-                    while (blk == null && w < 30) { Thread.sleep(5); w += 5; synchronized(jb) { blk = jb.remove(next) } }
-                }
+                if (filling) { Thread.sleep(10); continue }
                 val b = blk
-                if (b != null) { miss = 0; audio.play(Adpcm.decodeBlock(b, 1)) }
-                else {
-                    miss++
-                    if (miss > 6 && synchronized(jb) { jb.isEmpty() }) { next = -1; miss = 0; continue }   // stream paused: buffer again
-                    audio.play(silence)
+                if (b == null) {
+                    if (until - now() > 25) { Thread.sleep(5); continue }        // still sound queued: the packet may yet arrive
+                    if (empty) { filling = true; target = minOf(target + 2, 14); good = 0 } else next++
+                    last?.let { p -> out(ShortArray(p.size) { (p[it] * (1f - it.toFloat() / p.size) * 0.6f).toInt().toShort() }) }   // soft fade, no click
+                    last = null
+                    continue
                 }
-                next++
+                val pcm = Adpcm.decodeBlock(b, 1); next++
+                over = if (synchronized(jb) { jb.size } > target + 2) over + 1 else 0
+                if (over > 20) { synchronized(jb) { jb.remove(next) }; next++; over = 0 }     // trim built-up delay gently
+                if (++good > 150) { good = 0; if (target > 3) target-- }
+                out(pcm); last = pcm
             }
         } catch (_: Exception) {
         } finally { try { audio.closeSpeaker() } catch (_: Exception) {} }
@@ -326,6 +358,8 @@ object Mesh {
 
     /** Every second: drop dead calls, keep the call timer moving, forget devices not heard from in a while. */
     private fun watch() {
+        links = HashMap(host.meshLinks()); updateBusy()
+        val ids = reachable().keys.toSet(); if (ids != lastReach) { lastReach = ids; host.meshChanged() }
         val c = call; val t = now()
         if (c != null && c.state == "active") {
             if (t - c.lastHeard > 20_000) { sendTo(c.peer, bye(c)); end(c, "Connection lost") } else host.meshChanged()

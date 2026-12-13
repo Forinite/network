@@ -43,7 +43,7 @@ object HighSpeed {
     @Volatile var busy = false
         private set
     var status by mutableStateOf("")
-    class Offer(val from: String, val name: String, val sid: String, val files: Int, val bytes: Long)
+    class Offer(val from: String, val name: String, val sid: String, val files: Int, val bytes: Long, val chat: Boolean, val update: Int)
     var offer by mutableStateOf<Offer?>(null)
     private class Item(val uri: Uri, val name: String, val size: Long)
     private var items = listOf<Item>()
@@ -51,6 +51,9 @@ object HighSpeed {
     private var peer = ""
     private var sending = false
     private var started = false
+    private var chat = false
+    private var update = 0
+    private var peerName = ""
     @Volatile private var server: ServerSocket? = null
     @Volatile private var socket: Socket? = null
     @Volatile private var inOurGroup = false
@@ -62,7 +65,7 @@ object HighSpeed {
     private fun begin(s: String, who: String, isSender: Boolean) { sid = s; peer = who; sending = isSender; started = false; busy = true; Net.updateQuiet(); Net.ver++ }
     private fun timeout(s: String, ms: Long, why: String) = h.postDelayed({ if (busy && sid == s && !started) finish(s, why) }, ms)
 
-    fun send(to: String, uris: List<Uri>) {
+    fun send(to: String, uris: List<Uri>, inChat: Boolean = false) {
         if (busy) { status = "A transfer is already running"; return }
         val list = uris.mapNotNull { u ->
             try {
@@ -73,9 +76,19 @@ object HighSpeed {
             } catch (_: Exception) { null }
         }
         if (list.isEmpty()) { status = "Couldn't read those files"; return }
+        offerItems(to, list, inChat, 0)
+    }
+    /** Sends this app itself to someone who asked for the update. */
+    fun sendApp(to: String, version: Int) {
+        if (busy) return
+        val f = File(Net.app.applicationInfo.sourceDir)
+        offerItems(to, listOf(Item(Uri.fromFile(f), "Network.apk", f.length())), false, version)
+    }
+    private fun offerItems(to: String, list: List<Item>, inChat: Boolean, version: Int) {
         val s = UUID.randomUUID().toString().take(8)
-        items = list; begin(s, to, true)
-        if (!tell(to, "offer", s, JSONObject().put("name", Net.myName).put("n", list.size).put("bytes", list.sumOf { it.size }))) { finish(s, "That device isn't connected"); return }
+        items = list; chat = inChat; update = version; begin(s, to, true)
+        val info = JSONObject().put("name", Net.myName).put("n", list.size).put("bytes", list.sumOf { it.size }).put("chat", inChat).put("update", version)
+        if (!tell(to, "offer", s, info)) { finish(s, "That device isn't connected"); return }
         status = "Waiting for them to accept…"
         timeout(s, 60_000, "No answer. The other phone needs this version of Network")
     }
@@ -85,7 +98,11 @@ object HighSpeed {
         val s = o.optString("sid"); val op = o.optString("op")
         if (op == "offer") {
             if (busy || offer != null) { tell(src, "no", s); return }
-            val of = Offer(src, o.optString("name", "Someone"), s, o.optInt("n"), o.optLong("bytes"))
+            val of = Offer(src, o.optString("name", "Someone"), s, o.optInt("n"), o.optLong("bytes"), o.optBoolean("chat"), o.optInt("update"))
+            if (of.update > 0) {            // only an update we asked for, and then without a second question
+                if (Updates.expecting(src, of.update)) { offer = of; accept() } else tell(src, "no", s)
+                return
+            }
             offer = of; Net.notify("High speed transfer", "${of.name} wants to send you ${of.files} file(s). Open Network to accept")
             h.postDelayed({ if (offer === of) offer = null }, 58_000)
             return
@@ -102,7 +119,7 @@ object HighSpeed {
     fun accept() {
         val of = offer ?: return; offer = null
         if (busy) return
-        begin(of.sid, of.from, false); status = "Waiting for the sender…"
+        chat = of.chat; update = of.update; peerName = of.name; begin(of.sid, of.from, false); status = "Waiting for the sender…"
         tell(of.from, "yes", of.sid); timeout(of.sid, 45_000, "The sender didn't start")
     }
     fun decline() { offer?.let { tell(it.from, "no", it.sid) }; offer = null }
@@ -111,6 +128,8 @@ object HighSpeed {
     private fun finish(s: String, msg: String, notifyPeer: Boolean = true) {
         if (!busy || s != sid) return
         busy = false; status = msg
+        if (update > 0 && msg != DONE) Updates.status = msg
+        if (sending && chat && msg == DONE) items.forEach { Net.addFileNote(peer, true, it.name, "") }
         if (notifyPeer && msg != DONE) tell(peer, "stop", s)
         try { server?.close() } catch (_: Exception) {}; try { socket?.close() } catch (_: Exception) {}; server = null; socket = null
         if (inOurGroup) { inOurGroup = false; try { mgr?.removeGroup(ch, null) } catch (_: Exception) {} }
@@ -209,7 +228,7 @@ object HighSpeed {
             socket = sock; sock.soTimeout = 30_000
             val din = DataInputStream(sock.getInputStream()); val out = DataOutputStream(sock.getOutputStream())
             out.writeUTF(o.getString("token")); out.flush()
-            val count = din.readInt(); val buf = ByteArray(1 shl 19)
+            val count = din.readInt(); val version = update; val inChat = chat; val who = peer; val label = peerName; val buf = ByteArray(1 shl 19)
             val got = ArrayList<Triple<String, String, File>>()
             h.post { status = "Receiving…" }
             repeat(count) {
@@ -225,9 +244,10 @@ object HighSpeed {
                 } catch (e: Exception) { m.end(false); throw e }
                 m.end(true); part = null; got.add(Triple(fid, name, f))
                 // save each finished file even if a later one fails
-                Thread {
+                if (version > 0) h.post { Updates.downloaded(f, version) }
+                else Thread {
                     val pub = Net.publicCopy(f, name, "")
-                    h.post { Net.addReceived(fid, name, f.absolutePath, "High speed transfer", pub) }
+                    h.post { Net.addReceived(fid, name, f.absolutePath, label, pub); if (inChat) Net.addFileNote(who, false, name, f.absolutePath) }
                 }.start()
             }
             out.writeByte(1); out.flush()
@@ -241,7 +261,7 @@ object HighSpeed {
 
     /** One row in the Transfers list, with live speed. Used from a single background thread. */
     private class Meter(name: String, val total: Long, out: Boolean) {
-        private val x = JSONObject().put("name", name).put("out", out).put("total", total).put("done", 0L).put("state", "active").put("pct", 0)
+        private val x = JSONObject().put("name", name).put("out", out).put("total", total).put("done", 0L).put("state", "active").put("pct", 0).put("hs", true)
         private val t0 = System.currentTimeMillis()
         private var done = 0L
         private var shown = 0L

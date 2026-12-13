@@ -37,8 +37,13 @@ object AudioEditor {
     var savedIn by mutableStateOf("")
     private val h = Handler(Looper.getMainLooper())
 
+    @Volatile private var stop = false
+    fun cancel() { stop = true }
+    private fun check() { if (stop) throw Exception("Cancelled") }
+
     fun convert(c: Context, uri: Uri) {
         if (busy) return
+        stop = false
         busy = true; progress = 0f; error = ""; result = null; savedIn = ""
         val app = c.applicationContext
         Thread {
@@ -59,6 +64,7 @@ object AudioEditor {
                     val f = File(File(app.filesDir, "in").apply { mkdirs() }, "${UUID.randomUUID().toString().take(8)}_$stem.${if (aac) "m4a" else "wav"}")
                     out = f
                     if (aac) copyAac(ex, fmt, f) else toWav(ex, fmt, f)
+                    check()
                     val pub = Net.publicCopy(f, f.name.substringAfter('_'), "", "Audio")
                     h.post { result = f; savedIn = pub; busy = false; Net.log("Extracted audio from \"$name\"") }
                 } finally { ex.release() }
@@ -80,6 +86,7 @@ object AudioEditor {
             val t = mux.addTrack(fmt); mux.start()
             val buf = ByteBuffer.allocate(1 shl 20); val info = MediaCodec.BufferInfo(); var n = 0
             while (true) {
+                check()
                 val size = ex.readSampleData(buf, 0); if (size < 0) break
                 info.set(0, size, ex.sampleTime, MediaCodec.BUFFER_FLAG_KEY_FRAME)
                 mux.writeSampleData(t, buf, info)
@@ -100,6 +107,7 @@ object AudioEditor {
                 var float = false; var total = 0L; var inDone = false; var n = 0
                 val info = MediaCodec.BufferInfo()
                 while (true) {
+                    check()
                     if (!inDone) {
                         val i = codec.dequeueInputBuffer(10_000)
                         if (i >= 0) {
@@ -153,7 +161,7 @@ object AudioEditor {
             Button({ pick.launch(arrayOf("video/*")) }, Modifier.fillMaxWidth(), enabled = !AudioEditor.busy) {
                 Icon(Icons.Filled.Movie, null); Spacer(Modifier.width(8.dp)); Text("Choose a video")
             }
-            if (AudioEditor.busy) { Text("Converting…", Modifier.padding(top = 12.dp)); LinearProgressIndicator(progress = { AudioEditor.progress }, Modifier.fillMaxWidth().padding(top = 8.dp)) }
+            if (AudioEditor.busy) { Text("Converting…", Modifier.padding(top = 12.dp)); LinearProgressIndicator(progress = { AudioEditor.progress }, Modifier.fillMaxWidth().padding(top = 8.dp)); TextButton({ AudioEditor.cancel() }) { Text("Cancel") } }
             if (AudioEditor.error.isNotEmpty()) Text(AudioEditor.error, Modifier.padding(top = 12.dp), color = cs.error)
             AudioEditor.result?.let { f ->
                 Panel(Modifier.fillMaxWidth().padding(top = 16.dp)) {

@@ -309,6 +309,12 @@ object Net : LanHost, MeshHost {
             }
             "fo" -> {   // someone offers us a file: accept only what we want, and only once
                 val fid = o.getString("fid"); val g = o.optString("g"); val kind = o.getString("kind")
+                if (kind == "dm") {                                            // a private file: always ask
+                    if (fid !in declined && !haveFid(fid) && !offers.containsKey(fid)) {
+                        pendingOffers[fid] = o.put("from", from); notify("File offered", "${o.optString("byName")} wants to send you \"${o.optString("name")}\""); touch()
+                    }
+                    return
+                }
                 val ok = !offers.containsKey(fid) && when {
                     kind == "hf" -> true
                     g.isNotEmpty() -> g in joined && !haveFid(fid)
@@ -328,9 +334,10 @@ object Net : LanHost, MeshHost {
             "fp" -> {
                 val pid = o.getLong("pid"); val fid = o.getString("fid"); pidFid[pid] = fid
                 if (from.startsWith("lan:")) { xfers[pid] = JSONObject().put("name", offers[fid]?.optString("name") ?: "file").put("out", false)
-                    .put("total", offers[fid]?.optLong("size") ?: 0L).put("done", 0L).put("state", "active").put("pct", 0); ver++ }
+                    .put("total", offers[fid]?.optLong("size") ?: 0L).put("done", 0L).put("state", "active").put("pct", 0).put("ep", from); ver++ }
             }
             "fe" -> finishLan(o.getLong("pid"))
+            "fx" -> dropXfer(o.getLong("pid"))
             "ap", "as", "an", "aa", "ago", "astop", "at1", "at2" -> handleAudio(from, o)
             "ghr", "ghm" -> handleGroupHistory(from, o)
             "fr" -> { val fid = o.getString("fid"); if (qrShares.containsKey(fid)) fileFor(fid)?.let { offer(from, fid, "f", "", nameOf(fid), it.length()) } }
@@ -436,7 +443,7 @@ object Net : LanHost, MeshHost {
     private fun haveFid(fid: String) = received.any { it.optString("fid") == fid } || gfiles.any { it.getString("fid") == fid }
     private fun fileFor(fid: String): File? {
         val p = gfiles.firstOrNull { it.getString("fid") == fid }?.getString("path") ?: qrShares[fid]?.getString("path")
-        return (p?.let { File(it) } ?: tmpOut[fid])?.takeIf { it.exists() }
+        return (p?.let { File(it) } ?: tmpOut[fid] ?: dmOut[fid]?.first)?.takeIf { it.exists() }
     }
     private fun nameOf(fid: String) = fileFor(fid)?.name?.substringAfter('_') ?: "file"
     /** QR text for a share: every file shared together (same "set") goes in ONE code: network://<owner>/<fid>,<fid>,... */
@@ -470,6 +477,7 @@ object Net : LanHost, MeshHost {
     }
     private fun sendFileTo(ep: String, fid: String) {
         val f = fileFor(fid) ?: return; val pid = peers[ep]?.substringBefore('|') ?: return
+        dmOut[fid]?.let { if (it.second != pid) return }                   // a private file only goes to its person
         val g = gfiles.firstOrNull { it.getString("fid") == fid }
         if (g != null && pid !in members(g.getString("g"))) return          // group files only go to group members
         if (ep.startsWith("lan:")) { sendFileLan(ep, fid, f); return }
@@ -479,6 +487,30 @@ object Net : LanHost, MeshHost {
         cc.sendPayload(ep, p); ver++
     }
 
+    private val dmOut = HashMap<String, Pair<File, String>>()
+    /** Offers files to one person over the link we already have (works with the PC app and over Bluetooth). */
+    fun sendDmFiles(to: String, uris: List<Uri>, onDone: (String) -> Unit) {
+        Thread {
+            val done = ArrayList<Pair<String, File>>()
+            uris.forEach { u -> val fid = newFid(); try { done.add(fid to copyIn(u, fid)) } catch (_: Exception) {} }
+            h.post {
+                val ep = peerEp(to)
+                if (ep == null || done.isEmpty()) { onDone(if (done.isEmpty()) "Couldn't read that file" else "They're not directly connected. Use High speed"); return@post }
+                done.forEach { (fid, f) ->
+                    val name = f.name.substringAfter('_'); dmOut[fid] = f to to
+                    offer(ep, fid, "dm", "", name, f.length()); addFileNote(to, true, "$name (offered)", f.absolutePath)
+                }
+                onDone("Sent. It transfers when they accept")
+            }
+        }.start()
+    }
+    /** A line in the private chat for a file. Local only: it is never sent or retried. */
+    fun addFileNote(peer: String, mine: Boolean, name: String, path: String) {
+        val m = JSONObject().put("id", UUID.randomUUID().toString()).put("to", if (mine) peer else myId).put("from", if (mine) myId else peer)
+            .put("fromName", if (mine) myName else knownUsers()[peer] ?: "Someone").put("text", "📎 $name").put("t", System.currentTimeMillis()).put("sent", true)
+        if (path.isNotEmpty()) m.put("file", path)
+        msgs[m.getString("id")] = m; touch()
+    }
     /** Share to a group: offered now to members in range, and to the rest whenever they connect later. */
     fun shareToGroup(gid: String, uri: Uri, onDone: (String) -> Unit) {
         val fid = newFid()
@@ -565,6 +597,7 @@ object Net : LanHost, MeshHost {
                 val rec = JSONObject().put("fid", fid).put("g", g).put("name", name).put("path", dst.absolutePath).put("by", off.optString("by")).put("byName", off.optString("byName"))
                 gfiles.add(rec); offerToMembers(rec)
             }
+            if (off.getString("kind") == "dm") addFileNote(off.optString("by"), false, name, dst.absolutePath)
             log("Received file \"$name\""); notify("File received", if (pub.isNotEmpty()) "$name · saved in ${pub.substringBeforeLast('/')}" else name)
         }
         xfers[pid]?.put("state", "done"); touch()
@@ -1081,7 +1114,7 @@ object Net : LanHost, MeshHost {
     private fun sendFileLan(ep: String, fid: String, f: File) {
         val pid = Math.abs(UUID.randomUUID().mostSignificantBits)
         send(ep, JSONObject().put("k", "fp").put("fid", fid).put("pid", pid))
-        val x = JSONObject().put("name", nameOf(fid)).put("out", true).put("total", f.length()).put("done", 0L).put("state", "active").put("pct", 0)
+        val x = JSONObject().put("name", nameOf(fid)).put("out", true).put("total", f.length()).put("done", 0L).put("state", "active").put("pct", 0).put("ep", ep)
         xfers[pid] = x; ver++
         Thread {
             var ok = true
@@ -1090,6 +1123,7 @@ object Net : LanHost, MeshHost {
                     val buf = ByteArray(65536); var sent = 0L; var last = -1
                     while (true) {
                         val n = ins.read(buf); if (n <= 0) break
+                        if (pid in cancelled) { ok = false; break }
                         Lan.sendChunk(ep, pid, buf, n); sent += n
                         val pct = if (f.length() > 0) (sent * 100 / f.length()).toInt() else 100
                         if (pct != last) { last = pct; val s2 = sent; h.post { x.put("done", s2).put("pct", pct); ver++ } }
@@ -1113,6 +1147,22 @@ object Net : LanHost, MeshHost {
         received.add(JSONObject().put("fid", fid).put("name", name).put("path", path).put("from", from).put("g", "").put("pub", pub))
         log("Received file \"$name\""); touch()
     }
+    private val cancelled: MutableSet<Long> = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+    fun cancelXfer(pid: Long) {
+        val x = xfers[pid] ?: return
+        if (x.optString("state") != "active") return
+        if (x.optBoolean("hs")) { HighSpeed.cancel(); return }
+        val ep = x.optString("ep")
+        if (ep.startsWith("lan:")) send(ep, JSONObject().put("k", "fx").put("pid", pid)) else cc.cancelPayload(pid)
+        pidFid[pid]?.let { declined.add(it); wanted.remove(it) }
+        dropXfer(pid)
+    }
+    private fun dropXfer(pid: Long) {
+        cancelled.add(pid)
+        xfers[pid]?.put("state", "failed")?.put("note", "Cancelled")
+        pidFid.remove(pid)?.let { offers.remove(it) }; filePay.remove(pid)
+        File(tmpDir, "$pid.part").delete(); ver++
+    }
     fun clearXfers() { xfers.entries.removeAll { it.value.optString("state") != "active" }; ver++ }
 
     // ---------- mesh + calls (see Mesh.kt) ----------
@@ -1121,12 +1171,14 @@ object Net : LanHost, MeshHost {
     override fun meshSendBin(link: String, b: ByteArray) = sendBin(link, b)
     override fun meshLater(ms: Long, r: () -> Unit) = postLater(ms, r)
     override fun meshChanged() { ver++ }
+    override val appVersion: Int get() = Updates.version()
+    override fun peerVersion(id: String, name: String, version: Int) = Updates.seen(id, name, version)
     private var voiceBusy = false
     private var wake: android.os.PowerManager.WakeLock? = null
     override fun meshBusy(on: Boolean) { voiceBusy = on; updateQuiet() }
     /** Calls and high speed transfers: stop searching (it steals radio time) and keep the CPU awake with the screen off. */
     fun updateQuiet() {
-        val on = voiceBusy || HighSpeed.busy
+        val on = voiceBusy || HighSpeed.busy || WebShare.running
         if (on == Lan.quiet) return
         Lan.quiet = on
         try {
@@ -1146,6 +1198,7 @@ object Net : LanHost, MeshHost {
                 if (m.optString("g").isEmpty() && m.optString("to") == myId) { handle(src, o); Mesh.sendData(src, JSONObject().put("k", "mack").put("id", m.getString("id"))) }
             }
             "hs" -> HighSpeed.onData(src, o)
+            "upd" -> Updates.onData(src, o)
             "mack" -> msgs[o.getString("id")]?.let { if (!it.optBoolean("sent")) { it.put("sent", true); touch() } }
         }
     }

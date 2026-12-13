@@ -83,7 +83,7 @@ class MainActivity : ComponentActivity() {
         val crashFile = File(filesDir, "crash.txt")
         if (Thread.getDefaultUncaughtExceptionHandler() !is CrashSaver) Thread.setDefaultUncaughtExceptionHandler(CrashSaver(crashFile, Thread.getDefaultUncaughtExceptionHandler()))
         val crash = try { if (crashFile.exists()) crashFile.readText() else null } catch (_: Exception) { null }
-        Net.init(this)
+        Net.init(this); Updates.load()
         if (s == null) Incoming.handle(this, intent)      // started from another app's Share / Open with
         setContent { NetTheme { Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             var report by remember { mutableStateOf(crash) }
@@ -238,10 +238,11 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
         dismissButton = { TextButton(onDismiss) { Text("Cancel") } })
 }
 
-@Composable fun InputBar(hint: String, send: (String) -> Unit) {
+@Composable fun InputBar(hint: String, attach: (@Composable () -> Unit)? = null, send: (String) -> Unit) {
     var t by remember { mutableStateOf("") }
     Surface(shadowElevation = 8.dp, color = MaterialTheme.colorScheme.surface) {
         Row(Modifier.fillMaxWidth().imePadding().padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            attach?.invoke()
             OutlinedTextField(t, { t = it }, Modifier.weight(1f), placeholder = { Text(hint, maxLines = 1) }, shape = RoundedCornerShape(24.dp), maxLines = 4)
             Spacer(Modifier.width(8.dp))
             FilledIconButton({ if (t.isNotBlank()) { send(t.trim()); t = "" } }, enabled = t.isNotBlank()) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
@@ -259,6 +260,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     }
     val cs = MaterialTheme.colorScheme
     val clip = LocalClipboardManager.current
+    val ctx = LocalContext.current
     var forward by remember { mutableStateOf<String?>(null) }
     forward?.let { t -> ForwardDialog(t) { forward = null } }
     LazyColumn(modifier.fillMaxWidth(), state = st, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -275,7 +277,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
                         DropdownMenuItem({ Text("Copy") }, { clip.setText(AnnotatedString(m.getString("text"))); menu = false }, leadingIcon = { Icon(Icons.Filled.ContentCopy, null) })
                         DropdownMenuItem({ Text("Forward") }, { forward = m.getString("text"); menu = false }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.Send, null) })
                     }
-                    Column(Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true }).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Column(Modifier.combinedClickable(onClick = { m.optString("file").let { if (it.isNotEmpty()) openFile(ctx, it) } }, onLongClick = { menu = true }).padding(horizontal = 12.dp, vertical = 8.dp)) {
                         if (showName && !mine) Text(m.getString("fromName"), style = MaterialTheme.typography.labelMedium, color = cs.secondary, fontWeight = FontWeight.Bold)
                         if (m.optBoolean("fwd")) Text("↪ Forwarded", style = MaterialTheme.typography.labelSmall, color = (if (mine) cs.onPrimary else cs.onSurface).copy(alpha = 0.6f))
                         Text(m.getString("text"), color = if (mine) cs.onPrimary else cs.onSurface)
@@ -306,6 +308,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
     Incoming.open?.let { op -> OpenAudioScreen(op, { group = it; dm = null; Incoming.open = null }) { Incoming.open = null }; return }
     val g = group; val d = dm; val v = Net.ver
     HighSpeedPrompt()
+    if (Mesh.call == null) UpdatePrompt()
     Mesh.call?.let { CallOverlay(it); return }          // a call takes the whole screen while it rings / runs
     Scaffold(containerColor = MaterialTheme.colorScheme.background, bottomBar = {
         if (g == null && d == null) NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
@@ -334,6 +337,8 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
                         "calls" -> CallsScreen { extra = null }
                         "friends" -> FriendsTab({ dm = it }) { extra = null }
                         "fast" -> HighSpeedScreen { extra = null }
+                        "web" -> WebShareScreen { extra = null }
+                        "updates" -> UpdatesScreen { extra = null }
                         "audio" -> AudioEditorScreen { extra = null }
                         else -> ExtrasTab { extra = it }
                     }
@@ -534,6 +539,7 @@ fun openFile(ctx: Context, path: String) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(if (out) Icons.Filled.Upload else Icons.Filled.Download, null, tint = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(10.dp))
                     Text(x.optString("name"), Modifier.weight(1f), maxLines = 1, fontWeight = FontWeight.SemiBold)
+                    if (state == "active") IconButton({ Net.xfers.entries.firstOrNull { it.value === x }?.let { Net.cancelXfer(it.key) } }) { Icon(Icons.Filled.Close, "Cancel") }
                     Text(when (state) { "done" -> "Done"; "failed" -> "Failed"; else -> "$pct%" } + x.optString("note").let { if (it.isEmpty()) "" else " · $it" }, style = MaterialTheme.typography.labelMedium,
                         color = if (state == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -674,7 +680,23 @@ fun openFile(ctx: Context, path: String) {
             }
         }
         ChatList(Net.dmThread(uid), Modifier.weight(1f), false)
-        InputBar(if (near) "Message" else "Schedule a message") { Net.sendDm(uid, it) }
+        Net.pendingOffers.values.filter { it.optString("kind") == "dm" && it.optString("by") == uid }.toList().forEach { OfferRow(it) }
+        if (HighSpeed.busy) Column(Modifier.padding(horizontal = 12.dp).heightIn(max = 180.dp).verticalScroll(rememberScrollState())) { Transfers() }
+        InputBar(if (near) "Message" else "Schedule a message", { AttachButton(uid) }) { Net.sendDm(uid, it) }
+    }
+}
+
+@Composable fun AttachButton(uid: String) {
+    val ctx = LocalContext.current; var menu by remember { mutableStateOf(false) }
+    fun say(s: String) = Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show()
+    val fast = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us -> if (us.isNotEmpty()) { HighSpeed.send(uid, us, true); say(HighSpeed.status) } }
+    val plain = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us -> if (us.isNotEmpty()) Net.sendDmFiles(uid, us) { say(it) } }
+    Box {
+        IconButton({ menu = true }) { Icon(Icons.Filled.AttachFile, "Send a file") }
+        DropdownMenu(menu, { menu = false }) {
+            DropdownMenuItem({ Text("High speed (Wi-Fi, phones)") }, { menu = false; fast.launch(arrayOf("*/*")) }, enabled = Net.online(uid))
+            DropdownMenuItem({ Text("Current connection (also PC)") }, { menu = false; plain.launch(arrayOf("*/*")) }, enabled = Net.near(uid))
+        }
     }
 }
 
@@ -1034,6 +1056,8 @@ private fun mmss(ms: Long): String { val s = ms / 1000; return "%d:%02d".format(
     val entries = listOf(
         Triple("media", "Media group", "Play audio or a video's sound on everyone's device at once") to Icons.Filled.MusicNote,
         Triple("calls", "Calls", if (reach > 0) "$reach ${if (reach == 1) "person" else "people"} you can call right now" else "Talk to anyone connected, even through other people") to Icons.Filled.Call,
+        Triple("web", "Share by camera", "Give the app or files to any phone with a QR code") to Icons.Filled.QrCode,
+        Triple("updates", "Updates", if (Updates.entries.isEmpty()) "Newer versions from people you connect to" else "${Updates.entries.size} newer version(s) waiting") to Icons.Filled.SystemUpdate,
         Triple("fast", "High speed transfer", "Send big files straight to another phone over Wi-Fi") to Icons.Filled.Bolt,
         Triple("audio", "Audio editor", "Turn a video into an audio file") to Icons.Filled.ContentCut,
         Triple("friends", "Friends", "${Net.friends.size} friend${if (Net.friends.size == 1) "" else "s"} · ${Net.friends.keys.count { Net.online(it) }} in range") to Icons.Filled.People)

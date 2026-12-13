@@ -31,6 +31,9 @@ interface MeshHost {
     fun meshBusy(on: Boolean) {}
     /** Higher = better link for voice, when two devices are linked in more than one way. */
     fun linkScore(link: String): Int = 0
+    /** This app's version number, told to others so they can offer to update. 0 = don't take part. */
+    val appVersion: Int get() = 0
+    fun peerVersion(id: String, name: String, version: Int) {}
 }
 
 /** Microphone and speaker for a call: 16 kHz, mono, 16-bit. */
@@ -93,7 +96,7 @@ object Mesh {
     private fun beat() { announce(); host.meshLater(8000) { beat() } }
     private fun announce() {
         if (host.myName.isBlank()) return
-        flood(JSONObject().put("k", "mp").put("src", host.myId).put("name", host.myName).put("hops", 0).put("mid", newMid()), null)
+        flood(JSONObject().put("k", "mp").put("src", host.myId).put("name", host.myName).put("hops", 0).put("mid", newMid()).put("v", host.appVersion), null)
     }
     /** Call (on the main thread) whenever a link opens or closes. */
     fun linksChanged() {
@@ -151,6 +154,7 @@ object Mesh {
                 if (!fresh(o.optString("mid"))) return true
                 val hops = o.optInt("hops") + 1
                 learn(o.optString("src"), o.optString("name"), from, hops)
+                if (o.optInt("v") > host.appVersion && host.appVersion > 0 && o.optString("src") != host.myId) host.peerVersion(o.optString("src"), o.optString("name"), o.optInt("v"))
                 if (hops < TTL) flood(JSONObject(o.toString()).put("hops", hops), from)
             }
             "mu" -> {

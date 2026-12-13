@@ -145,10 +145,10 @@ object AudioEditor {
         } finally { try { codec.stop() } catch (_: Exception) {}; codec.release() }
     }
 
-    fun share(c: Context, f: File) {
+    fun share(c: Context, f: File, title: String = "Share audio") {
         val u = FileProvider.getUriForFile(c, "${c.packageName}.fileprovider", f)
         c.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType(Net.mime(f.name)).putExtra(Intent.EXTRA_STREAM, u)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share audio"))
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), title))
     }
 }
 

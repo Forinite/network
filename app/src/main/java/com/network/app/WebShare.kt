@@ -35,6 +35,8 @@ import java.net.Socket
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import kotlin.random.Random
 
 /**
@@ -52,6 +54,9 @@ object WebShare {
     var ssid by mutableStateOf("")
     var pass by mutableStateOf("")
     var downloads by mutableIntStateOf(0)
+    var step2 by mutableStateOf(false)
+    var many by mutableStateOf(false)            // default: one person, step 2 appears by itself
+    var sameWifi by mutableStateOf(false)
     private var items = listOf<Item>()
     private var server: ServerSocket? = null
     private val clients = java.util.Collections.synchronizedSet(HashSet<Socket>())
@@ -75,7 +80,12 @@ object WebShare {
         } catch (_: Exception) {}
         if (list.isEmpty()) { status = "Nothing to share. Pick a file or include the app"; return }
         items = list; downloads = 0; wifiQr = null; url = null; ssid = ""; pass = ""
-        running = true; status = "Starting…"; val s = ++session; Net.updateQuiet()
+        running = true; step2 = false; status = "Starting…"; val s = ++session; Net.updateQuiet()
+        if (sameWifi) {
+            val ip = wifiAddress()
+            if (ip != null) serve(s, "", "", ip) else { stop(); status = "Connect to the Wi-Fi first, then try again" }
+            return
+        }
         h.postDelayed({ if (running && s == session && url == null) fallbackHotspot(s) }, 12_000)
         p2pGroup(s)
     }
@@ -136,6 +146,45 @@ object WebShare {
             .flatMap { n -> n.inetAddresses.toList().filter { it is Inet4Address && it.isSiteLocalAddress }.map { n.name to it.hostAddress!! } }
     } catch (_: Exception) { emptyList() }
 
+    private fun wifiAddress() = addresses().filter { it.first.startsWith("wlan") || it.first.startsWith("ap") || it.first.startsWith("swlan") }.firstOrNull()?.second
+
+    /**
+     * One-person sharing: notice when their phone has joined and move to step 2. Two checks, because phones joining as ordinary Wi-Fi
+     * aren't always listed by Wi-Fi Direct: the group's client list, and pinging the small network this phone just made.
+     */
+    private fun watchForGuest(s: Int, ip: String) {
+        val fresh = madeGroup || hotspot != null                 // a network made just now has nobody on it yet
+        fun waiting() = running && s == session && !step2
+        fun joined() { h.post { if (waiting()) { step2 = true; status = "They've joined. Now scan this one" } } }
+        fun askGroup() {
+            if (!waiting() || !madeGroup) return
+            val m = mgr; val c = ch
+            if (m != null && c != null) m.requestGroupInfo(c) { g -> if (g != null && g.clientList.isNotEmpty()) joined() }
+            h.postDelayed({ askGroup() }, 1500)
+        }
+        askGroup()
+        Thread {
+            val prefix = ip.substringBeforeLast('.') + "."
+            val pool = Executors.newFixedThreadPool(48)
+            var before: Set<String>? = if (fresh) emptySet() else null
+            try {
+                while (waiting()) {
+                    val known = before
+                    val found = pool.invokeAll((1..254).map { prefix + it }.filter { it != ip }.map { a ->
+                        Callable {
+                            val up = waiting() && try { Runtime.getRuntime().exec(arrayOf("/system/bin/ping", "-c", "1", "-W", "1", a)).waitFor() == 0 } catch (_: Exception) { false }
+                            if (up && known != null && a !in known) joined()
+                            if (up) a else null
+                        }
+                    }).mapNotNull { it.get() }.toSet()
+                    if (before == null) before = found
+                    Thread.sleep(500)
+                }
+            } catch (_: Exception) {
+            } finally { pool.shutdownNow() }
+        }.start()
+    }
+
     /** If Wi-Fi Direct won't do it: Android's local hotspot, and failing that whatever Wi-Fi this phone is already on. */
     private fun fallbackHotspot(s: Int) {
         if (!running || s != session || url != null || hotspot != null) return
@@ -176,6 +225,7 @@ object WebShare {
         wifiQr = if (name.isEmpty()) null else "WIFI:T:WPA;S:${esc(name)};P:${esc(key)};;"
         url = "http://$ip:${ss.localPort}/$token"
         status = "Ready. Keep this screen on until they finish"
+        if (name.isNotEmpty() && !many) watchForGuest(s, ip)
         val list = items
         Thread {
             while (!ss.isClosed) {
@@ -255,7 +305,6 @@ object WebShare {
     val cs = MaterialTheme.colorScheme
     var withApp by remember { mutableStateOf(true) }
     var files by remember { mutableStateOf<List<Uri>>(emptyList()) }
-    var second by remember { mutableStateOf(false) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { files = it }
     Column(Modifier.fillMaxSize()) {
         Header("Share by camera", "They only need their phone camera", back)
@@ -263,25 +312,35 @@ object WebShare {
             if (!WebShare.running) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { Checkbox(withApp, { withApp = it }); Text("Include the Network app") }
                 OutlinedButton({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth()) { Text(if (files.isEmpty()) "Add files" else "${files.size} file(s) chosen") }
-                Button({ second = false; WebShare.start(files, withApp) }, Modifier.fillMaxWidth().padding(top = 8.dp), enabled = withApp || files.isNotEmpty()) { Text("Start sharing") }
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(!WebShare.many, { WebShare.many = false }, { Text("Share to one") })
+                    FilterChip(WebShare.many, { WebShare.many = true }, { Text("Share to many") })
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Switch(WebShare.sameWifi, { WebShare.sameWifi = it }); Spacer(Modifier.width(10.dp)); Text("We're on the same Wi-Fi (one code only)")
+                }
+                Button({ WebShare.start(files, withApp) }, Modifier.fillMaxWidth().padding(top = 8.dp), enabled = withApp || files.isNotEmpty()) { Text("Start sharing") }
                 Text("Turn Wi-Fi on first. No internet or data is used.", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
             }
             if (WebShare.status.isNotEmpty()) Text(WebShare.status, Modifier.padding(top = 10.dp))
             val link = WebShare.url
             if (WebShare.running && link != null) {
                 val wifi = WebShare.wifiQr
-                if (wifi != null && !second) {
+                if (wifi != null && !WebShare.step2) {
                     Text("Step 1: scan to join my Wi-Fi", fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
                     QrBox(wifi)
                     Text("Or join by hand: ${WebShare.ssid}\nPassword: ${WebShare.pass}", style = MaterialTheme.typography.bodySmall)
-                    Button({ second = true }, Modifier.padding(top = 8.dp)) { Text("They've joined: show step 2") }
+                    if (!WebShare.many) Text("The next code appears by itself once they join.", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    // one person: kept as a way out if a phone can't be detected
+                    if (WebShare.many) Button({ WebShare.step2 = true }, Modifier.padding(top = 8.dp)) { Text("Everyone's joined: show step 2") }
+                    else TextButton({ WebShare.step2 = true }) { Text("Not switching? Show step 2") }
                 } else {
                     Text(if (wifi != null) "Step 2: scan to get the files" else "Be on the same Wi-Fi as me, then scan", fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
                     QrBox(link)
                     Text(link, style = MaterialTheme.typography.bodySmall)
                     Text("Page not loading? On their phone, stay connected to this Wi-Fi even if it says there's no internet, and turn mobile data off for a moment.",
                         Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                    if (wifi != null) TextButton({ second = false }) { Text("Back to step 1") }
+                    if (wifi != null) TextButton({ WebShare.step2 = false; WebShare.many = true }) { Text("Back to step 1") }
                 }
                 Text("Downloads completed: ${WebShare.downloads}", Modifier.padding(top = 8.dp))
             }

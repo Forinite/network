@@ -90,7 +90,7 @@ object HighSpeed {
         val info = JSONObject().put("name", Net.myName).put("n", list.size).put("bytes", list.sumOf { it.size }).put("chat", inChat).put("update", version)
         if (!tell(to, "offer", s, info)) { finish(s, "That device isn't connected"); return }
         status = "Waiting for them to accept…"
-        timeout(s, 60_000, "No answer. The other phone needs this version of Network")
+        timeout(s, 60_000, "No answer. The other device needs this version of Network")
     }
 
     /** A "hs" message from the mesh (main thread). */
@@ -112,7 +112,10 @@ object HighSpeed {
         when (op) {
             "no" -> finish(s, "They declined or are busy", false)
             "stop" -> finish(s, "The other side cancelled", false)
-            "yes" -> if (sending && !started) { started = true; status = "Setting up a direct link…"; host(s) }
+            "yes" -> if (sending && !started) {
+                started = true; status = "Setting up a direct link…"
+                if (o.optBoolean("pc")) serve(s, "", "") else host(s)      // a PC can't join a Wi-Fi Direct group: use the shared network
+            }
             "go" -> if (!sending && !started) { started = true; status = "Connecting…"; Thread { receive(s, o) }.start() }
         }
     }
@@ -200,7 +203,7 @@ object HighSpeed {
                 }
                 din.readByte()                  // the receiver has everything
                 h.post { finish(s, DONE) }
-            } catch (_: Exception) { h.post { finish(s, "Transfer failed. Keep the phones close with Wi-Fi on") } }
+            } catch (_: Exception) { h.post { finish(s, "Transfer failed. Keep Wi-Fi on. For a PC, use the same Wi-Fi or this phone's hotspot") } }
         }.start()
     }
 
@@ -255,7 +258,7 @@ object HighSpeed {
             h.post { Net.notify("High speed transfer", "Received ${got.size} file(s)"); finish(s, DONE) }
         } catch (_: Exception) {
             part?.delete()
-            h.post { finish(s, "Couldn't complete the transfer. Keep the phones close with Wi-Fi on") }
+            h.post { finish(s, "Couldn't complete the transfer. Keep Wi-Fi on. For a PC, use the same Wi-Fi or this phone's hotspot") }
         }
     }
 

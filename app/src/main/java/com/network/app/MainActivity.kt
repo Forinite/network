@@ -695,8 +695,8 @@ fun openFile(ctx: Context, path: String) {
     Box {
         IconButton({ menu = true }) { Icon(Icons.Filled.AttachFile, "Send a file") }
         DropdownMenu(menu, { menu = false }) {
-            DropdownMenuItem({ Text("High speed (Wi-Fi, phones)") }, { menu = false; fast.launch(arrayOf("*/*")) }, enabled = Net.online(uid))
-            DropdownMenuItem({ Text("Current connection (also PC)") }, { menu = false; plain.launch(arrayOf("*/*")) }, enabled = Net.near(uid))
+            DropdownMenuItem({ Text("High speed (Wi-Fi)") }, { menu = false; fast.launch(arrayOf("*/*")) }, enabled = Net.online(uid))
+            DropdownMenuItem({ Text("Current connection") }, { menu = false; plain.launch(arrayOf("*/*")) }, enabled = Net.near(uid))
         }
     }
 }

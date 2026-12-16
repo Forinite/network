@@ -180,11 +180,11 @@ object CallAlerts {
     rv(); val ctx = LocalContext.current; val gate = rememberMicGate()
     val ok = Mesh.canReach(id)
     IconButton({ gate { val m = Mesh.startCall(id, name); if (m.isNotEmpty()) Toast.makeText(ctx, m, Toast.LENGTH_LONG).show() } }, enabled = ok) {
-        Icon(Icons.Filled.Call, "Call $name")
+        Icon(Icons.Filled.Call, "Call $name", tint = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
     }
 }
 
-private val Green = Color(0xFF16A34A)
+private val Green = Color(0xFF25D366)
 private val Red = Color(0xFFDC2626)
 
 /** Full screen while a call is ringing, running or just ended. */
@@ -194,21 +194,21 @@ private val Red = Color(0xFFDC2626)
     LaunchedEffect(c.state) { while (true) { kotlinx.coroutines.delay(1000); tick++ } }
     val secs = if (c.startedAt > 0) (System.currentTimeMillis() - c.startedAt) / 1000 else 0
     val hops = Mesh.reachable()[c.peer]?.second ?: 0
-    Surface(Modifier.fillMaxSize(), color = cs.primaryContainer) {
+    Surface(Modifier.fillMaxSize(), color = Color(0xFF0B0B0B)) {
         Column(Modifier.fillMaxSize().systemBarsPadding().padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(Modifier.weight(1f))
             Avatar(c.peerName, 112.dp)
             Spacer(Modifier.height(18.dp))
-            Text(c.peerName, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = cs.onPrimaryContainer)
+            Text(c.peerName, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = Color.White)
             Text(when (c.state) {
                 "calling" -> "Calling…"
                 "ringing" -> "Ringing…"
                 "incoming" -> "Incoming call"
-                "active" -> "%d:%02d".format(secs / 60, secs % 60) + if (c.autoAnswered) " · answered automatically" else ""
+                "active" -> "%d:%02d".format(secs / 60, secs % 60) + if (c.autoAnswered) "" else ""
                 else -> c.reason
-            }, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.titleMedium, color = cs.onPrimaryContainer)
-            if (hops > 1 && c.state != "ended") Text("Through ${hops - 1} other device${if (hops > 2) "s" else ""}", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = cs.onPrimaryContainer)
-            if (c.state == "active" && !c.micOk) Text("Your microphone isn't available, so they can't hear you", Modifier.padding(top = 8.dp), color = cs.error, style = MaterialTheme.typography.bodyMedium)
+            }, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.titleMedium, color = Color.White)
+            if (hops > 1 && c.state != "ended") Text("Through ${hops - 1} other device${if (hops > 2) "s" else ""}", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = Color.White)
+            if (c.state == "active" && !c.micOk) Text("Microphone unavailable", Modifier.padding(top = 8.dp), color = Color(0xFFFF6B60), style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.weight(1.2f))
             when (c.state) {
                 "incoming" -> Row(horizontalArrangement = Arrangement.spacedBy(56.dp)) {
@@ -231,45 +231,37 @@ private val Red = Color(0xFFDC2626)
 @Composable private fun RoundAction(icon: ImageVector, label: String, color: Color, onClick: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         FilledIconButton(onClick, Modifier.size(72.dp), colors = IconButtonDefaults.filledIconButtonColors(containerColor = color, contentColor = Color.White)) { Icon(icon, label, Modifier.size(32.dp)) }
-        Text(label, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge)
+        Text(label, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge, color = Color.White)
     }
 }
 @Composable private fun Toggle(icon: ImageVector, label: String, on: Boolean, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.size(60.dp).clip(CircleShape).background(if (on) cs.primary else cs.surface), contentAlignment = Alignment.Center) {
-            IconButton(onClick) { Icon(icon, label, tint = if (on) cs.onPrimary else cs.onSurface) }
+        Box(Modifier.size(60.dp).clip(CircleShape).background(if (on) Color.White else Color(0xFF2A2A2A)), contentAlignment = Alignment.Center) {
+            IconButton(onClick) { Icon(icon, label, tint = if (on) Color.Black else Color.White) }
         }
-        Text(label, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelMedium)
+        Text(label, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelMedium, color = Color.White)
     }
 }
 
-/** Extras → Calls: everyone reachable right now (directly or through others), with a call button, and the ring option. */
-@Composable fun CallsScreen(back: () -> Unit) {
+/** Everyone reachable right now, with a call button. */
+@Composable fun CallsTab() {
     val v = Net.ver; val cs = MaterialTheme.colorScheme
     val people = Mesh.reachable()
     Column(Modifier.fillMaxSize()) {
-        Header("Calls", "Talk to anyone connected, even through other people", back)
-        LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
-            item {
-                Panel(Modifier.fillMaxWidth()) {
-                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Make calls ring", fontWeight = FontWeight.SemiBold)
-                            Text(if (Mesh.ringIncoming) "Incoming calls ring and wait for you to answer." else "Incoming calls connect straight away, without ringing.",
-                                style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                        }
-                        Switch(Mesh.ringIncoming, { Mesh.setRing(it) })
-                    }
-                }
-                if (!Mesh.ringIncoming && !PhoneAudio.micAllowed()) Text("Allow the microphone (start any call once) so calls can connect without ringing. Until then they ring.",
-                    Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall, color = cs.error)
-                Section("Reachable now")
-            }
-            if (people.isEmpty()) item { Empty(Icons.Filled.Call, "Nobody reachable", "People appear here when they're connected to you, or to someone you're connected to.") }
+        Text("Calls", Modifier.padding(start = 20.dp, top = 14.dp, bottom = 10.dp), fontSize = 26.sp, fontWeight = FontWeight.Bold, color = cs.primary)
+        LazyColumn {
+            if (people.isEmpty()) item { Empty(Icons.Filled.Call, "No one to call right now") }
             items(people.entries.toList(), key = { it.key }) { (id, p) ->
                 val (name, hops) = p
-                PersonRow(id, name, if (hops <= 1) "Connected directly" else "Through ${hops - 1} other device${if (hops > 2) "s" else ""}", null) { CallButton(id, name) }
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Avatar(name, 50.dp, true); Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(if (hops <= 1) "Connected" else "Through ${hops - 1} other${if (hops > 2) "s" else ""}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    }
+                    CallButton(id, name)
+                }
             }
         }
     }

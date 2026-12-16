@@ -4,5 +4,5 @@
     <path android:fillColor="#FFFFFF" android:pathData="M54,33m-5.5,0a5.5,5.5 0 1,0 11,0a5.5,5.5 0 1,0 -11,0"/>
     <path android:fillColor="#FFFFFF" android:pathData="M36,65m-5.5,0a5.5,5.5 0 1,0 11,0a5.5,5.5 0 1,0 -11,0"/>
     <path android:fillColor="#FFFFFF" android:pathData="M72,65m-5.5,0a5.5,5.5 0 1,0 11,0a5.5,5.5 0 1,0 -11,0"/>
-    <path android:fillColor="#4FD1C5" android:pathData="M54,54m-8,0a8,8 0 1,0 16,0a8,8 0 1,0 -16,0"/>
+    <path android:fillColor="#B9F6CA" android:pathData="M54,54m-8,0a8,8 0 1,0 16,0a8,8 0 1,0 -16,0"/>
 </vector>

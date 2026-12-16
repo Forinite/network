@@ -121,13 +121,11 @@ object ShareTargets {
 private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LONG).show()
 
 /** Shown when the person picked Network (or a group row) in another app's share sheet. */
-@Composable fun ShareScreen(sh: Incoming.Share, openGroup: (String) -> Unit, done: () -> Unit) {
-    val ctx = LocalContext.current; val cs = MaterialTheme.colorScheme
+@Composable fun ShareScreen(sh: Incoming.Share, open: (Dest) -> Unit, done: () -> Unit) {
+    val ctx = LocalContext.current; val v = Net.ver
     BackHandler { done() }
-    val codes = remember { mutableStateListOf<Triple<String, String, ImageBitmap>>() }   // fid, name, QR
-    val scan = rememberLauncherForActivityResult(ScanContract()) { r -> r.contents?.let { toast(ctx, Net.collect(it)) } }
     var handled by remember { mutableStateOf(false) }
-    val target = sh.group?.let { Net.groups[it] }?.takeIf { sh.group in Net.joined }
+    val target = sh.group?.takeIf { it in Net.joined }
 
     fun toGroup(gid: String) {
         val g = Net.groups[gid] ?: return
@@ -135,56 +133,31 @@ private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LON
             val u = sh.uris.first(); val video = ctx.contentResolver.getType(u)?.startsWith("video/") == true
             Net.audioStart(gid, u, true, video, false) { toast(ctx, it) }
         } else sh.uris.forEach { Net.shareToGroup(gid, it) { m -> toast(ctx, m) } }
-        openGroup(gid)
+        open(Dest("group", gid))
     }
+    LaunchedEffect(Unit) { if (!handled && target != null) { handled = true; toGroup(target) } }
+    if (target != null) return
 
-    LaunchedEffect(Unit) {
-        if (handled) return@LaunchedEffect; handled = true
-        if (target != null) { toGroup(target.getString("id")); return@LaunchedEffect }
-        // default target: put the file(s) on the Network and show ONE QR code for all of them
-        Net.shareWithNetwork(sh.uris) { s ->
-            if (s.isEmpty()) toast(ctx, "Couldn't read ${if (sh.uris.size == 1) "that file" else "those files"}")
-            else {
-                val fids = s.substringAfterLast('/').split(',')
-                val label = if (fids.size == 1) Net.qrShares[fids[0]]?.optString("name") ?: "file" else "${fids.size} files: " + fids.joinToString(", ") { Net.qrShares[it]?.optString("name") ?: "file" }
-                codes.add(Triple(fids[0], label, qr(s)))
-            }
-        }
-    }
-    if (target != null) return   // already forwarded to the group
-
-    Column(Modifier.fillMaxSize()) {
-        Header("Share with Network", "${sh.uris.size} file(s)", done)
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
-            if (codes.isEmpty()) item { Text("Preparing…", color = cs.onSurfaceVariant) }
-            items(codes.toList(), key = { it.first }) { (_, name, img) ->
-                Panel(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
-                    Column(Modifier.padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(name, fontWeight = FontWeight.Bold, maxLines = 2)
-                        Image(img, "QR code", Modifier.padding(top = 10.dp).fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(12.dp)))
-                        Text("Ask the other person to open Network → Me → Scan QR. One scan gets every file. Keep this app open until they have them.",
-                            Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                    }
+    val reach = Mesh.reachable()
+    val people = (reach.map { it.key to it.value.first } + Net.knownUsers().filter { !reach.containsKey(it.key) }.map { it.key to it.value })
+    Column(Modifier.fillMaxSize().systemBarsPadding()) {
+        Header("Send to", "${sh.uris.size} file${if (sh.uris.size == 1) "" else "s"}", done)
+        LazyColumn {
+            item { ListRow(Icons.Filled.QrCode2, "Anyone nearby, with a camera", onClick = { WebShare.start(sh.uris, false); open(Dest("web")) }) }
+            val groups = Net.groups.values.filter { it.getString("id") in Net.joined }
+            if (groups.isNotEmpty()) item { Section("Groups") }
+            items(groups.toList(), key = { "g" + it.getString("id") }) { g ->
+                Row(Modifier.fillMaxWidth().clickable { toGroup(g.getString("id")) }.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Avatar(g.optString("name"), 44.dp); Spacer(Modifier.width(14.dp))
+                    Text(g.optString("name") + if (g.optString("type") == "audio") " · media" else "", fontWeight = FontWeight.SemiBold, maxLines = 1)
                 }
             }
-            item {
-                OutlinedButton({ scan.launch(ScanOptions().setOrientationLocked(false).setBeepEnabled(false).setPrompt("Scan a Network QR code")) }, Modifier.fillMaxWidth()) {
-                    Icon(Icons.Filled.QrCodeScanner, null); Spacer(Modifier.width(8.dp)); Text("Scan a QR code instead")
+            if (people.isNotEmpty()) item { Section("People") }
+            items(people, key = { "p" + it.first }) { (id, n) ->
+                Row(Modifier.fillMaxWidth().clickable { sendToPerson(ctx, id, sh.uris); open(Dest("dm", id)) }.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Avatar(n, 44.dp, Net.online(id)); Spacer(Modifier.width(14.dp))
+                    Column { Text(n, fontWeight = FontWeight.SemiBold, maxLines = 1); Text(Net.where(id), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
-                val mine = Net.groups.values.filter { it.getString("id") in Net.joined }
-                if (mine.isNotEmpty()) Section("Or send to a group")
-                mine.forEach { g ->
-                    val gid = g.getString("id")
-                    Panel(Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable {
-                        codes.forEach { Net.stopQrSet(it.first) }; toGroup(gid)
-                    }) {
-                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Avatar(g.optString("name"), 36.dp); Spacer(Modifier.width(12.dp))
-                            Text(g.optString("name") + if (g.optString("type") == "audio") " · media group" else "", fontWeight = FontWeight.SemiBold, maxLines = 1)
-                        }
-                    }
-                }
-                Button({ done() }, Modifier.fillMaxWidth().padding(top = 16.dp)) { Text("Done") }
             }
         }
     }
@@ -204,7 +177,7 @@ private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LON
     Column(Modifier.fillMaxSize()) {
         Header("Play in a media group", fileName, done)
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
-            if (rooms.isEmpty()) item { Empty(Icons.Filled.MusicNote, "No media group yet", "Create one, and ask the others to join it. Then open the audio again.") }
+            if (rooms.isEmpty()) item { Empty(Icons.Filled.MusicNote, "No media group yet") }
             items(rooms, key = { it.getString("id") }) { g ->
                 val gid = g.getString("id"); val here = Net.presentOthers(gid).size
                 Panel(Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable {

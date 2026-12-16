@@ -52,6 +52,7 @@ object HighSpeed {
     private var sending = false
     private var started = false
     private var chat = false
+    private var fallback: (() -> Unit)? = null      // used once if the fast link fails, so the file still goes over the link already in use
     private var update = 0
     private var peerName = ""
     @Volatile private var server: ServerSocket? = null
@@ -65,7 +66,7 @@ object HighSpeed {
     private fun begin(s: String, who: String, isSender: Boolean) { sid = s; peer = who; sending = isSender; started = false; busy = true; Net.updateQuiet(); Net.ver++ }
     private fun timeout(s: String, ms: Long, why: String) = h.postDelayed({ if (busy && sid == s && !started) finish(s, why) }, ms)
 
-    fun send(to: String, uris: List<Uri>, inChat: Boolean = false) {
+    fun send(to: String, uris: List<Uri>, inChat: Boolean = false, fallback: (() -> Unit)? = null) {
         if (busy) { status = "A transfer is already running"; return }
         val list = uris.mapNotNull { u ->
             try {
@@ -76,7 +77,7 @@ object HighSpeed {
             } catch (_: Exception) { null }
         }
         if (list.isEmpty()) { status = "Couldn't read those files"; return }
-        offerItems(to, list, inChat, 0)
+        offerItems(to, list, inChat, 0); this.fallback = fallback
     }
     /** Sends this app itself to someone who asked for the update. */
     fun sendApp(to: String, version: Int) {
@@ -86,7 +87,7 @@ object HighSpeed {
     }
     private fun offerItems(to: String, list: List<Item>, inChat: Boolean, version: Int) {
         val s = UUID.randomUUID().toString().take(8)
-        items = list; chat = inChat; update = version; begin(s, to, true)
+        items = list; chat = inChat; update = version; fallback = null; begin(s, to, true)
         val info = JSONObject().put("name", Net.myName).put("n", list.size).put("bytes", list.sumOf { it.size }).put("chat", inChat).put("update", version)
         if (!tell(to, "offer", s, info)) { finish(s, "That device isn't connected"); return }
         status = "Waiting for them to accept…"
@@ -137,6 +138,8 @@ object HighSpeed {
         try { server?.close() } catch (_: Exception) {}; try { socket?.close() } catch (_: Exception) {}; server = null; socket = null
         if (inOurGroup) { inOurGroup = false; try { mgr?.removeGroup(ch, null) } catch (_: Exception) {} }
         Net.updateQuiet(); Net.ver++
+        val fb = fallback; fallback = null
+        if (sending && fb != null && msg != DONE && msg != "Cancelled" && !msg.startsWith("They declined")) { status = "Sending over the current connection"; fb() }
     }
     private const val DONE = "Transfer complete"
 
@@ -285,30 +288,4 @@ object HighSpeed {
         text = { Text("${o.name} wants to send you ${o.files} file(s), ${sizeText(o.bytes)}.") },
         confirmButton = { TextButton({ HighSpeed.accept() }) { Text("Accept") } },
         dismissButton = { TextButton({ HighSpeed.decline() }) { Text("Decline") } })
-}
-
-@Composable fun HighSpeedScreen(back: () -> Unit) {
-    val v = Net.ver; val cs = MaterialTheme.colorScheme
-    var to by remember { mutableStateOf("") }
-    val people = Mesh.reachable()
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us -> if (us.isNotEmpty()) HighSpeed.send(to, us) }
-    Column(Modifier.fillMaxSize()) {
-        Header("High speed transfer", "Direct phone to phone over Wi-Fi", back)
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-            Text("Turn Wi-Fi on for both phones and keep them close. No internet or router is needed.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-            Section("Send to")
-            if (people.isEmpty()) Text("Nobody is connected yet")
-            people.forEach { (id, p) ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(to == id, { to = id }); Text(p.first)
-                }
-            }
-            Button({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth().padding(top = 12.dp), enabled = !HighSpeed.busy && to in people) {
-                Icon(Icons.Filled.Bolt, null); Spacer(Modifier.width(8.dp)); Text("Choose files and send")
-            }
-            if (HighSpeed.status.isNotEmpty()) Text(HighSpeed.status, Modifier.padding(top = 10.dp))
-            if (v >= 0 && HighSpeed.busy) OutlinedButton({ HighSpeed.cancel() }) { Text("Cancel") }
-            Transfers()
-        }
-    }
 }

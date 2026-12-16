@@ -14,6 +14,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -55,6 +58,8 @@ object WebShare {
     var pass by mutableStateOf("")
     var downloads by mutableIntStateOf(0)
     var step2 by mutableStateOf(false)
+    var opened by mutableStateOf(false)          // their browser has loaded the page
+    var downloading by mutableIntStateOf(0)
     var many by mutableStateOf(false)            // default: one person, step 2 appears by itself
     var sameWifi by mutableStateOf(false)
     private var items = listOf<Item>()
@@ -80,7 +85,7 @@ object WebShare {
         } catch (_: Exception) {}
         if (list.isEmpty()) { status = "Nothing to share. Pick a file or include the app"; return }
         items = list; downloads = 0; wifiQr = null; url = null; ssid = ""; pass = ""
-        running = true; step2 = false; status = "Starting…"; val s = ++session; Net.updateQuiet()
+        running = true; step2 = false; opened = false; downloading = 0; status = "Starting…"; val s = ++session; Net.updateQuiet()
         if (sameWifi) {
             val ip = wifiAddress()
             if (ip != null) serve(s, "", "", ip) else { stop(); status = "Connect to the Wi-Fi first, then try again" }
@@ -251,9 +256,14 @@ object WebShare {
             val head = first[0] == "HEAD"
             fun reply(code: String, type: String, len: Long, extra: String = "") =
                 out.write("HTTP/1.1 $code\r\nContent-Type: $type\r\nContent-Length: $len\r\nConnection: close\r\n$extra\r\n".toByteArray())
+            val wantsIcon = path.last() == "icon.png" || path.last() == "favicon.ico"
             val item = if (path.size >= 2 && path[0] == token) path[1].toIntOrNull()?.let { list.getOrNull(it) } else null
             when {
-                path.size == 1 && path[0] == token -> { val b = page(token, list).toByteArray(); reply("200 OK", "text/html; charset=utf-8", b.size.toLong()); if (!head) out.write(b) }
+                wantsIcon -> { val b = iconPng; reply("200 OK", "image/png", b.size.toLong(), "Cache-Control: max-age=3600\r\n"); if (!head) out.write(b) }
+                path.size == 1 && path[0] == token -> {
+                    val b = page(token, list).toByteArray(); reply("200 OK", "text/html; charset=utf-8", b.size.toLong()); if (!head) out.write(b)
+                    h.post { opened = true; if (url != null) status = "They've opened the page" }
+                }
                 item != null -> {
                     val start = if (item.size > 0 && from in 1 until item.size) from else 0L
                     val safe = URLEncoder.encode(item.name, "UTF-8").replace("+", "%20")
@@ -270,7 +280,15 @@ object WebShare {
         } finally { clients.remove(c); try { c.close() } catch (_: Exception) {} }
     }
 
+    private val iconPng: ByteArray by lazy {
+        val d = androidx.core.content.ContextCompat.getDrawable(Net.app, R.drawable.ic_logo)!!
+        val b = android.graphics.Bitmap.createBitmap(256, 256, android.graphics.Bitmap.Config.ARGB_8888)
+        d.setBounds(0, 0, 256, 256); d.draw(android.graphics.Canvas(b))
+        java.io.ByteArrayOutputStream().also { b.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+    }
+
     private fun send(item: Item, start: Long, out: OutputStream) {
+        h.post { downloading++ }
         active.incrementAndGet()
         try {
             item.open().use { i ->
@@ -279,20 +297,41 @@ object WebShare {
                 i.copyTo(out, 1 shl 17)
             }
             h.post { downloads++ }
-        } finally { active.decrementAndGet() }
+        } finally { active.decrementAndGet(); h.post { downloading-- } }
     }
 
     private fun page(token: String, list: List<Item>): String {
         fun html(t: String) = t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
-        val rows = list.mapIndexed { i, it ->
-            "<a href=\"/$token/$i\" download><b>${html(it.name)}</b><span>${sizeText(it.size)} · Download</span></a>"
+        val app = list.indexOfFirst { it.name == "Network.apk" }
+        val rows = list.mapIndexedNotNull { i, it ->
+            if (i == app) null else "<a class=file href=\"/$token/$i\" download><span><b>${html(it.name)}</b><small>${sizeText(it.size)}</small></span><i>↓</i></a>"
         }.joinToString("")
-        val help = if (list.any { it.name == "Network.apk" })
-            "<p>To install Network (Android only): tap Network.apk, open the downloaded file, and allow installs from this browser when your phone asks.</p>" else ""
-        return "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Network</title>" +
-            "<style>body{font-family:sans-serif;margin:20px;background:#fff;color:#111}a{display:block;border:1px solid #bbb;border-radius:14px;padding:16px;margin:12px 0;text-decoration:none;color:inherit;word-break:break-all}" +
-            "span{display:block;color:#06c;margin-top:6px}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}a{border-color:#444}span{color:#6bf}}</style>" +
-            "<h2>Shared with you by ${html(Net.myName)}</h2>$rows$help"
+        val install = if (app < 0) "" else
+            "<a class=btn id=get href=\"/$token/$app\" download>Install Network</a>" +
+            "<p class=mut id=nota hidden>Network is an Android app. Open this page on an Android phone to install it.</p>" +
+            "<div class=card id=how hidden><ol><li>Open the file that just downloaded (tap <b>Open</b> on the download notice)</li><li>Tap <b>Install</b>. If your phone asks, allow installs from this browser</li></ol></div>"
+        val files = if (rows.isEmpty()) "" else "<div class=card>$rows</div>"
+        return """<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta name=theme-color content="#008069">
+<title>Network</title><link rel=icon href="/$token/icon.png"><link rel=apple-touch-icon href="/$token/icon.png">
+<style>
+:root{--bg:#fff;--fg:#111b21;--mut:#667781;--card:#f0f2f5;--g:#008069;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--fg:#e9edef;--mut:#8e9ba3;--card:#1a1a1a;--g:#25d366;--on:#00210f}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif;display:flex;justify-content:center;padding:36px 20px}
+main{width:100%;max-width:420px}.hero{text-align:center;margin-bottom:26px}
+.hero img{width:104px;height:104px;border-radius:24px;box-shadow:0 6px 22px #0003}
+h1{margin:16px 0 2px;font-size:28px}.mut{color:var(--mut)}.hero p{margin:0}
+.btn{display:block;text-align:center;background:var(--g);color:var(--on);border-radius:999px;padding:17px;font-weight:700;font-size:18px;text-decoration:none;margin:14px 0}
+.card{background:var(--card);border-radius:18px;padding:6px 18px;margin:14px 0}.card ol{padding-left:20px;margin:12px 0}.card li{margin:8px 0}
+.file{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 0;color:inherit;text-decoration:none;border-bottom:1px solid #8883}
+.file:last-child{border:0}.file b{word-break:break-all}.file small{display:block;color:var(--mut)}.file i{font-style:normal;color:var(--g);font-size:22px}
+</style>
+<main><div class=hero><img src="/$token/icon.png" alt=""><h1>Network</h1><p class=mut>From ${html(Net.myName)}</p></div>
+$install$files</main>
+<script>
+var g=document.getElementById('get');
+if(g){if(!/android/i.test(navigator.userAgent)){g.style.display='none';document.getElementById('nota').hidden=false}
+else g.addEventListener('click',function(){setTimeout(function(){document.getElementById('how').hidden=false},500)})}
+</script>"""
     }
 }
 
@@ -306,45 +345,53 @@ object WebShare {
     var withApp by remember { mutableStateOf(true) }
     var files by remember { mutableStateOf<List<Uri>>(emptyList()) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { files = it }
+    var hint by remember { mutableStateOf(false) }
+    // if their browser hasn't opened the page a little while after step 2 appears, say what usually fixes it
+    LaunchedEffect(WebShare.step2, WebShare.running) { hint = false; if (WebShare.running && WebShare.step2) { kotlinx.coroutines.delay(12_000); if (!WebShare.opened) hint = true } }
     Column(Modifier.fillMaxSize()) {
-        Header("Share by camera", "They only need their phone camera", back)
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Header("Share with a phone camera", null, back)
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             if (!WebShare.running) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { Checkbox(withApp, { withApp = it }); Text("Include the Network app") }
-                OutlinedButton({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth()) { Text(if (files.isEmpty()) "Add files" else "${files.size} file(s) chosen") }
-                Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(!WebShare.many, { WebShare.many = false }, { Text("Share to one") })
-                    FilterChip(WebShare.many, { WebShare.many = true }, { Text("Share to many") })
+                Section("Share")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(withApp, { withApp = !withApp }, { Text("Network app") }, leadingIcon = { Icon(Icons.Filled.Android, null, Modifier.size(18.dp)) })
+                    AssistChip({ pick.launch(arrayOf("*/*")) }, { Text(if (files.isEmpty()) "Add files" else "${files.size} file${if (files.size == 1) "" else "s"}") }, leadingIcon = { Icon(Icons.Filled.AttachFile, null, Modifier.size(18.dp)) })
                 }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Switch(WebShare.sameWifi, { WebShare.sameWifi = it }); Spacer(Modifier.width(10.dp)); Text("We're on the same Wi-Fi (one code only)")
+                Section("Who")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(!WebShare.many, { WebShare.many = false }, { Text("One person") })
+                    FilterChip(WebShare.many, { WebShare.many = true }, { Text("Many people") })
                 }
-                Button({ WebShare.start(files, withApp) }, Modifier.fillMaxWidth().padding(top = 8.dp), enabled = withApp || files.isNotEmpty()) { Text("Start sharing") }
-                Text("Turn Wi-Fi on first. No internet or data is used.", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Already on the same Wi-Fi", Modifier.weight(1f)); Switch(WebShare.sameWifi, { WebShare.sameWifi = it })
+                }
+                Button({ WebShare.start(files, withApp) }, Modifier.fillMaxWidth().height(52.dp).padding(top = 0.dp), enabled = withApp || files.isNotEmpty(), shape = CircleShape) { Text("Start") }
             }
-            if (WebShare.status.isNotEmpty()) Text(WebShare.status, Modifier.padding(top = 10.dp))
+            if (WebShare.status.isNotEmpty() && !(WebShare.running && WebShare.url != null)) Text(WebShare.status, Modifier.padding(top = 12.dp), color = cs.onSurfaceVariant)
             val link = WebShare.url
             if (WebShare.running && link != null) {
                 val wifi = WebShare.wifiQr
-                if (wifi != null && !WebShare.step2) {
-                    Text("Step 1: scan to join my Wi-Fi", fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
-                    QrBox(wifi)
-                    Text("Or join by hand: ${WebShare.ssid}\nPassword: ${WebShare.pass}", style = MaterialTheme.typography.bodySmall)
-                    if (!WebShare.many) Text("The next code appears by itself once they join.", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                    // one person: kept as a way out if a phone can't be detected
-                    if (WebShare.many) Button({ WebShare.step2 = true }, Modifier.padding(top = 8.dp)) { Text("Everyone's joined: show step 2") }
-                    else TextButton({ WebShare.step2 = true }) { Text("Not switching? Show step 2") }
+                val first = wifi != null && !WebShare.step2
+                Text(if (first) "Step 1 of 2" else if (wifi != null) "Step 2 of 2" else "Scan to open", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.labelLarge, color = cs.primary, fontWeight = FontWeight.Bold)
+                Text(if (first) "Scan to join my Wi-Fi" else "Scan to get it", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                QrBox(if (first) wifi!! else link)
+                if (first) {
+                    Text("${WebShare.ssid}  ·  ${WebShare.pass}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    if (WebShare.many) Button({ WebShare.step2 = true }, Modifier.padding(top = 12.dp), shape = CircleShape) { Text("Everyone's in. Next") }
+                    else { Text("Waiting for them to join…", Modifier.padding(top = 12.dp), color = cs.onSurfaceVariant); TextButton({ WebShare.step2 = true }) { Text("Skip") } }
                 } else {
-                    Text(if (wifi != null) "Step 2: scan to get the files" else "Be on the same Wi-Fi as me, then scan", fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
-                    QrBox(link)
-                    Text(link, style = MaterialTheme.typography.bodySmall)
-                    Text("Page not loading? On their phone, stay connected to this Wi-Fi even if it says there's no internet, and turn mobile data off for a moment.",
-                        Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                    if (wifi != null) TextButton({ WebShare.step2 = false; WebShare.many = true }) { Text("Back to step 1") }
+                    Text(when { WebShare.downloading > 0 -> "Downloading…"; WebShare.downloads > 0 -> "${WebShare.downloads} download${if (WebShare.downloads == 1) "" else "s"} done"; WebShare.opened -> "Page opened"; else -> WebShare.status.ifEmpty { "Waiting…" } },
+                        Modifier.padding(top = 8.dp), color = cs.onSurfaceVariant)
+                    if (hint && !WebShare.opened) Panel(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                        Column(Modifier.padding(14.dp)) {
+                            Text("Not opening?", fontWeight = FontWeight.SemiBold)
+                            Text("On their phone: tap Stay connected if it asks, or turn off mobile data for a moment.", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                        }
+                    }
+                    if (wifi != null) TextButton({ WebShare.step2 = false }) { Text("Back") }
                 }
-                Text("Downloads completed: ${WebShare.downloads}", Modifier.padding(top = 8.dp))
             }
-            if (WebShare.running) OutlinedButton({ WebShare.stop() }, Modifier.padding(vertical = 12.dp)) { Text("Stop sharing") }
+            if (WebShare.running) OutlinedButton({ WebShare.stop() }, Modifier.padding(vertical = 16.dp)) { Text("Stop sharing") }
         }
     }
 }

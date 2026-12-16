@@ -9,6 +9,8 @@ import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -127,9 +129,9 @@ object Updates {
     val ctx = LocalContext.current; val tick = Updates.fileTick + Net.ver
     val people = Mesh.reachable()
     Column(Modifier.fillMaxSize()) {
-        Header("Updates", "This phone runs 1.${Updates.version()}", back)
+        Header("Updates", "Version 1.${Updates.version()}", back)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-            if (Updates.entries.isEmpty()) Text("No newer version seen yet. It shows up here when you connect to someone who has one.")
+            if (Updates.entries.isEmpty()) Empty(Icons.Filled.SystemUpdate, "You're up to date")
             Updates.entries.entries.sortedByDescending { it.key }.forEach { (v, e) ->
                 val have = tick >= 0 && Updates.apk(v).exists()
                 Panel(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {

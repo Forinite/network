@@ -143,6 +143,7 @@ private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LON
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
         Header("Send to", "${sh.uris.size} file${if (sh.uris.size == 1) "" else "s"}", done)
         LazyColumn {
+            item { ListRow(Icons.Filled.QrCodeScanner, "Many people, by QR", "They scan with Network", onClick = { Net.shareWithNetwork(sh.uris) { if (it.isEmpty()) toast(ctx, "Couldn't read that file") }; open(Dest("qr")) }) }
             item { ListRow(Icons.Filled.QrCode2, "Anyone nearby, with a camera", onClick = { WebShare.start(sh.uris, false); open(Dest("web")) }) }
             val groups = Net.groups.values.filter { it.getString("id") in Net.joined }
             if (groups.isNotEmpty()) item { Section("Groups") }

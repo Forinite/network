@@ -119,6 +119,7 @@ fun sendToPerson(ctx: Context, uid: String, uris: List<Uri>) {
                     "history" -> HistoryScreen(pop)
                     "media" -> MediaGroups(pop, push)
                     "web" -> WebShareScreen(pop)
+                    "qr" -> QrShareScreen(pop)
                     "updates" -> UpdatesScreen(pop)
                     "audioed" -> AudioEditorScreen(pop)
                     "videoed" -> VideoEditorScreen(pop)
@@ -557,6 +558,7 @@ private fun dayLabel(d: LocalDate): String = when (ChronoUnit.DAYS.between(d, Lo
             }
             HorizontalDivider(color = cs.outlineVariant)
         }
+        item { ListRow(Icons.Filled.QrCodeScanner, "Share by QR", "Send or scan with Network", onClick = { open(Dest("qr")) }) }
         item { ListRow(Icons.Filled.QrCode2, "Share with a phone camera", onClick = { open(Dest("web")) }) }
         item { ListRow(Icons.Filled.SystemUpdate, "Updates", if (updates > 0) "$updates new" else null, onClick = { open(Dest("updates")) }) }
         item { ListRow(Icons.Filled.FolderOpen, "Files", onClick = { open(Dest("files")) }) }

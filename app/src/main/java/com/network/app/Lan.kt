@@ -20,6 +20,8 @@ interface LanHost {
     fun lanJson(link: String, o: JSONObject)
     fun lanProgress(pid: Long, bytes: Long)
     fun lanBin(link: String, data: ByteArray)
+    /** Call audio, delivered straight from the reader thread. */
+    fun lanVoice(link: String, data: ByteArray)
 }
 
 /**
@@ -31,6 +33,10 @@ object Lan {
     const val TCP = 47631
     const val UDP = 47632
     lateinit var host: LanHost
+    /** True during calls / big transfers: background searching pauses so it doesn't disturb them. */
+    @Volatile var quiet = false
+    private val voiceQueued = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+    private fun pool(link: String) = pools.computeIfAbsent(link) { Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } } }
     private val links = ConcurrentHashMap<String, DataOutputStream>()
     private val pools = ConcurrentHashMap<String, ExecutorService>()
     private val rx = ConcurrentHashMap<Long, OutputStream>()
@@ -69,7 +75,7 @@ object Lan {
             for (l in links.keys.toList()) {
                 if (now - (linkRx[l] ?: now) > 50_000) { NLog.add("link $l went silent, closing it"); linkClose[l]?.invoke(); continue }
                 val d = links[l] ?: continue
-                pools.getOrPut(l) { Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } } }.execute {
+                pool(l).execute {
                     try { frame(d, 3, ByteArray(0)) } catch (_: Exception) { try { d.close() } catch (_: Exception) {} }
                 }
             }
@@ -84,14 +90,17 @@ object Lan {
 
     fun sendJson(link: String, o: JSONObject) {
         val d = links[link] ?: return
-        pools.getOrPut(link) { Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } } }.execute {
+        pool(link).execute {
             try { frame(d, 0, o.toString().toByteArray(Charsets.UTF_8)) } catch (_: Exception) { try { d.close() } catch (_: Exception) {} }
         }
     }
     fun sendBin(link: String, data: ByteArray) {
         val d = links[link] ?: return
-        pools.getOrPut(link) { Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } } }.execute {
-            try { frame(d, 2, data) } catch (_: Exception) { try { d.close() } catch (_: Exception) {} }
+        val q = if (data.isNotEmpty() && data[0] == 0x56.toByte()) voiceQueued.computeIfAbsent(link) { java.util.concurrent.atomic.AtomicInteger() } else null
+        if (q != null && q.get() > 25) return          // the link is over 1.5 s behind: dropping is better than piling up delay
+        q?.incrementAndGet()
+        pool(link).execute {
+            try { frame(d, 2, data) } catch (_: Exception) { try { d.close() } catch (_: Exception) {} } finally { q?.decrementAndGet() }
         }
     }
     /** Blocking; call from a background thread. */
@@ -169,7 +178,7 @@ object Lan {
     private fun scanLoop() {
         Thread.sleep(4000)
         while (true) {
-            try { scan() } catch (_: Exception) {}
+            try { if (!quiet) scan() } catch (_: Exception) {}
             scans++
             Thread.sleep(if (links.isEmpty()) 10_000 else 60_000)
         }
@@ -249,7 +258,7 @@ object Lan {
                         host.runMain { host.lanJson(cur, o) }
                     }
                 } else if (type == 1 && link != null && len > 8) chunk(buf)
-                else if (type == 2 && link != null) { val l2 = link; host.runMain { host.lanBin(l2, buf) } }
+                else if (type == 2 && link != null) { val l2 = link; if (buf.isNotEmpty() && buf[0] == 0x56.toByte()) host.lanVoice(l2, buf) else host.runMain { host.lanBin(l2, buf) } }
             }
         } catch (_: Exception) {
         } finally {

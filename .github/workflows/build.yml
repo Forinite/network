@@ -3,6 +3,9 @@ on:
   push:
     branches: [main, master]
   workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,7 +17,16 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
       - run: gradle assembleRelease --no-daemon
-      - uses: actions/upload-artifact@v4
+      - name: Publish the APK as a release (does not use artifact storage)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk Network.apk
+          gh release create "build-${{ github.run_number }}" Network.apk --title "Build ${{ github.run_number }}" --notes "Android app, build ${{ github.run_number }}"
+      - name: Also keep a short-lived artifact
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
         with:
           name: network-apk
           path: app/build/outputs/apk/release/app-release.apk
+          retention-days: 1

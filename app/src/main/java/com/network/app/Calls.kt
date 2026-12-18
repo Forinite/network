@@ -10,8 +10,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.*
 import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AutomaticGainControl
-import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -36,7 +34,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
@@ -47,8 +44,7 @@ object PhoneAudio : CallAudio {
     @Volatile private var rec: AudioRecord? = null
     @Volatile private var track: AudioTrack? = null
     private var aec: AcousticEchoCanceler? = null
-    private var ns: NoiseSuppressor? = null
-    private var agc: AutomaticGainControl? = null
+    @Volatile private var loud = false
     private fun am(): AudioManager? = app.getSystemService(AudioManager::class.java)
 
     fun micAllowed() = ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -58,14 +54,13 @@ object PhoneAudio : CallAudio {
         stopMic()
         return try {
             val min = AudioRecord.getMinBufferSize(Mesh.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val r = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, Mesh.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, Mesh.FRAME * 8))
+            val r = AudioRecord(MediaRecorder.AudioSource.MIC, Mesh.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, Mesh.FRAME * 8))
             if (r.state != AudioRecord.STATE_INITIALIZED) { r.release(); return false }
-            try { if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(r.audioSessionId)?.apply { enabled = true } } catch (_: Exception) {}
-            try { if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(r.audioSessionId)?.apply { enabled = true } } catch (_: Exception) {}
-            try { if (AutomaticGainControl.isAvailable()) agc = AutomaticGainControl.create(r.audioSessionId)?.apply { enabled = true } } catch (_: Exception) {}
+            // Plain microphone, no noise suppression: the voice filters are what made calls sound thin and underwater.
+            // Echo cancelling is only needed (and only switched on) when the loudspeaker is in use.
+            try { if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(r.audioSessionId)?.apply { enabled = loud } } catch (_: Exception) {}
             r.startRecording(); rec = r
             Thread({
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
                 val buf = ShortArray(Mesh.FRAME)
                 try {
                     outer@ while (rec === r) {
@@ -81,19 +76,32 @@ object PhoneAudio : CallAudio {
     override fun stopMic() {
         val r = rec; rec = null
         try { r?.stop() } catch (_: Exception) {}; try { r?.release() } catch (_: Exception) {}
-        try { aec?.release() } catch (_: Exception) {}; try { ns?.release() } catch (_: Exception) {}; try { agc?.release() } catch (_: Exception) {}; aec = null; ns = null; agc = null
+        try { aec?.release() } catch (_: Exception) {}; aec = null
     }
     override fun openSpeaker(): Boolean = try {
-        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
         am()?.mode = AudioManager.MODE_IN_COMMUNICATION
         val min = AudioTrack.getMinBufferSize(Mesh.RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val t = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(Mesh.RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-            .setBufferSizeInBytes(maxOf(min, Mesh.FRAME * 2 * 2)).setTransferMode(AudioTrack.MODE_STREAM).build()
-        t.play(); track = t; true
+            .setBufferSizeInBytes(maxOf(min, Mesh.RATE * 2)).setTransferMode(AudioTrack.MODE_STREAM).build()   // ~1 s: a late packet or a busy moment can't starve it
+        written = 0L; t.play(); track = t; true
     } catch (_: Exception) { false }
-    override fun play(pcm: ShortArray) { track?.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING) }
+    @Volatile private var written = 0L
+    override fun play(pcm: ShortArray) {
+        val t = track ?: return
+        var off = 0
+        while (off < pcm.size && track === t) {                       // never block for long: if the speaker is full, wait briefly and keep going
+            val k = t.write(pcm, off, pcm.size - off, AudioTrack.WRITE_NON_BLOCKING)
+            if (k < 0) return
+            off += k; written += k
+            if (off < pcm.size) Thread.sleep(5)
+        }
+    }
+    override fun queuedMs(): Int {
+        val t = track ?: return -1
+        return try { ((written - (t.playbackHeadPosition.toLong() and 0xFFFFFFFFL)).coerceAtLeast(0) * 1000 / Mesh.RATE).toInt() } catch (_: Exception) { -1 }
+    }
     override fun closeSpeaker() {
         val t = track; track = null
         try { t?.stop() } catch (_: Exception) {}; try { t?.release() } catch (_: Exception) {}
@@ -101,6 +109,7 @@ object PhoneAudio : CallAudio {
     }
     @Suppress("DEPRECATION")
     override fun setLoud(on: Boolean) {
+        loud = on; try { aec?.enabled = on } catch (_: Exception) {}
         try {
             val m = am() ?: return
             if (Build.VERSION.SDK_INT >= 31) {
@@ -181,11 +190,11 @@ object CallAlerts {
     rv(); val ctx = LocalContext.current; val gate = rememberMicGate()
     val ok = Mesh.canReach(id)
     IconButton({ gate { val m = Mesh.startCall(id, name); if (m.isNotEmpty()) Toast.makeText(ctx, m, Toast.LENGTH_LONG).show() } }, enabled = ok) {
-        Icon(Icons.Filled.Call, "Call $name", tint = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+        Icon(Icons.Filled.Call, "Call $name")
     }
 }
 
-private val Green = Color(0xFF25D366)
+private val Green = Color(0xFF16A34A)
 private val Red = Color(0xFFDC2626)
 
 /** Full screen while a call is ringing, running or just ended. */
@@ -195,21 +204,21 @@ private val Red = Color(0xFFDC2626)
     LaunchedEffect(c.state) { while (true) { kotlinx.coroutines.delay(1000); tick++ } }
     val secs = if (c.startedAt > 0) (System.currentTimeMillis() - c.startedAt) / 1000 else 0
     val hops = Mesh.reachable()[c.peer]?.second ?: 0
-    Surface(Modifier.fillMaxSize(), color = Color(0xFF0B0B0B)) {
+    Surface(Modifier.fillMaxSize(), color = cs.primaryContainer) {
         Column(Modifier.fillMaxSize().systemBarsPadding().padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(Modifier.weight(1f))
             Avatar(c.peerName, 112.dp)
             Spacer(Modifier.height(18.dp))
-            Text(c.peerName, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = Color.White)
+            Text(c.peerName, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = cs.onPrimaryContainer)
             Text(when (c.state) {
                 "calling" -> "Calling…"
                 "ringing" -> "Ringing…"
                 "incoming" -> "Incoming call"
-                "active" -> "%d:%02d".format(secs / 60, secs % 60) + if (c.autoAnswered) "" else ""
+                "active" -> "%d:%02d".format(secs / 60, secs % 60) + if (c.autoAnswered) " · answered automatically" else ""
                 else -> c.reason
-            }, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.titleMedium, color = Color.White)
-            if (hops > 1 && c.state != "ended") Text("Through ${hops - 1} other device${if (hops > 2) "s" else ""}", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = Color.White)
-            if (c.state == "active" && !c.micOk) Text("Microphone unavailable", Modifier.padding(top = 8.dp), color = Color(0xFFFF6B60), style = MaterialTheme.typography.bodyMedium)
+            }, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.titleMedium, color = cs.onPrimaryContainer)
+            if (hops > 1 && c.state != "ended") Text("Through ${hops - 1} other device${if (hops > 2) "s" else ""}", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = cs.onPrimaryContainer)
+            if (c.state == "active" && !c.micOk) Text("Your microphone isn't available, so they can't hear you", Modifier.padding(top = 8.dp), color = cs.error, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.weight(1.2f))
             when (c.state) {
                 "incoming" -> Row(horizontalArrangement = Arrangement.spacedBy(56.dp)) {
@@ -232,37 +241,45 @@ private val Red = Color(0xFFDC2626)
 @Composable private fun RoundAction(icon: ImageVector, label: String, color: Color, onClick: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         FilledIconButton(onClick, Modifier.size(72.dp), colors = IconButtonDefaults.filledIconButtonColors(containerColor = color, contentColor = Color.White)) { Icon(icon, label, Modifier.size(32.dp)) }
-        Text(label, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge, color = Color.White)
+        Text(label, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge)
     }
 }
 @Composable private fun Toggle(icon: ImageVector, label: String, on: Boolean, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.size(60.dp).clip(CircleShape).background(if (on) Color.White else Color(0xFF2A2A2A)), contentAlignment = Alignment.Center) {
-            IconButton(onClick) { Icon(icon, label, tint = if (on) Color.Black else Color.White) }
+        Box(Modifier.size(60.dp).clip(CircleShape).background(if (on) cs.primary else cs.surface), contentAlignment = Alignment.Center) {
+            IconButton(onClick) { Icon(icon, label, tint = if (on) cs.onPrimary else cs.onSurface) }
         }
-        Text(label, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelMedium, color = Color.White)
+        Text(label, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelMedium)
     }
 }
 
-/** Everyone reachable right now, with a call button. */
-@Composable fun CallsTab() {
+/** Extras → Calls: everyone reachable right now (directly or through others), with a call button, and the ring option. */
+@Composable fun CallsScreen(back: () -> Unit) {
     val v = Net.ver; val cs = MaterialTheme.colorScheme
     val people = Mesh.reachable()
     Column(Modifier.fillMaxSize()) {
-        Text("Calls", Modifier.padding(start = 20.dp, top = 14.dp, bottom = 10.dp), fontSize = 26.sp, fontWeight = FontWeight.Bold, color = cs.primary)
-        LazyColumn {
-            if (people.isEmpty()) item { Empty(Icons.Filled.Call, "No one to call right now") }
+        Header("Calls", "Talk to anyone connected, even through other people", back)
+        LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
+            item {
+                Panel(Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Make calls ring", fontWeight = FontWeight.SemiBold)
+                            Text(if (Mesh.ringIncoming) "Incoming calls ring and wait for you to answer." else "Incoming calls connect straight away, without ringing.",
+                                style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                        }
+                        Switch(Mesh.ringIncoming, { Mesh.setRing(it) })
+                    }
+                }
+                if (!Mesh.ringIncoming && !PhoneAudio.micAllowed()) Text("Allow the microphone (start any call once) so calls can connect without ringing. Until then they ring.",
+                    Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall, color = cs.error)
+                Section("Reachable now")
+            }
+            if (people.isEmpty()) item { Empty(Icons.Filled.Call, "Nobody reachable", "People appear here when they're connected to you, or to someone you're connected to.") }
             items(people.entries.toList(), key = { it.key }) { (id, p) ->
                 val (name, hops) = p
-                Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Avatar(name, 50.dp, true); Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text(if (hops <= 1) "Connected" else "Through ${hops - 1} other${if (hops > 2) "s" else ""}", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                    }
-                    CallButton(id, name)
-                }
+                PersonRow(id, name, if (hops <= 1) "Connected directly" else "Through ${hops - 1} other device${if (hops > 2) "s" else ""}", null) { CallButton(id, name) }
             }
         }
     }

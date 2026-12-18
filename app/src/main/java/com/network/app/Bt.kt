@@ -167,7 +167,7 @@ object Bt {
         Thread.sleep(6000)
         while (true) {
             try {
-                if (on() && allowed() && !Lan.quiet) {
+                if (on() && allowed()) {
                     val connected = Lan.linkCount()
                     scan(if (connected == 0) 12_000L else 8_000L)
                     val ad = adapter()!!

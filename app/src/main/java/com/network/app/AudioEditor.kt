@@ -156,7 +156,7 @@ object AudioEditor {
     val ctx = LocalContext.current; val cs = MaterialTheme.colorScheme
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) AudioEditor.convert(ctx, u) }
     Column(Modifier.fillMaxSize()) {
-        Header("Audio editor", null, back)
+        Header("Audio editor", "Video to audio", back)
         Column(Modifier.padding(horizontal = 16.dp)) {
             Button({ pick.launch(arrayOf("video/*")) }, Modifier.fillMaxWidth(), enabled = !AudioEditor.busy) {
                 Icon(Icons.Filled.Movie, null); Spacer(Modifier.width(8.dp)); Text("Choose a video")
@@ -167,7 +167,7 @@ object AudioEditor {
                 Panel(Modifier.fillMaxWidth().padding(top = 16.dp)) {
                     Column(Modifier.padding(14.dp)) {
                         Text(f.name.substringAfter('_'), fontWeight = FontWeight.Bold)
-                        Text(sizeText(f.length()) + if (AudioEditor.savedIn.isNotEmpty()) " · saved in ${AudioEditor.savedIn.substringBeforeLast('/')}" else "",
+                        Text(sizeText(f.length()) + if (AudioEditor.savedIn.isNotEmpty()) " · saved in ${AudioEditor.savedIn.substringBeforeLast('/')}" else " · use Share to keep a copy",
                             style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                         Row(Modifier.padding(top = 8.dp)) {
                             Button({ openFile(ctx, f.absolutePath) }) { Text("Play") }; Spacer(Modifier.width(8.dp))

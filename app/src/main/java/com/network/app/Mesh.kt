@@ -66,8 +66,6 @@ interface CallAudio {
 object Mesh {
     const val RATE = 16000
     const val FRAME = Adpcm.S                 // 1025 samples = 64 ms at 16 kHz
-    /** Offer the 8-bit µ-law voice format (twice the data of ADPCM, clearer). Set false to always use 4-bit ADPCM. */
-    const val CLEAR_VOICE = true
     private const val TTL = 8
     private const val VOICE: Byte = 0x56
     private lateinit var host: MeshHost
@@ -223,8 +221,6 @@ object Mesh {
         @Volatile var lastHeard = 0L
         @Volatile var micOk = true
         var autoAnswered = false
-        /** The other side understands the clearer 8-bit voice format (flag "q" in inv/acc). Older apps don't send it and keep getting ADPCM. */
-        @Volatile var wide = false
     }
     @Volatile var call: Call? = null
         private set
@@ -241,12 +237,12 @@ object Mesh {
         if (!canReach(peer)) return "$name isn't connected right now, not even through other people"
         val c = Call(Random.nextInt(), peer, name, true); call = c
         synchronized(jb) { jb.clear() }
-        sendTo(peer, JSONObject().put("t", "inv").put("cid", c.cid).put("q", if (CLEAR_VOICE) 1 else 0))
+        sendTo(peer, JSONObject().put("t", "inv").put("cid", c.cid))
         changed(c)
         host.meshLater(45_000) { if (call === c && (c.state == "calling" || c.state == "ringing")) { sendTo(peer, bye(c)); end(c, "No answer") } }
         return ""
     }
-    fun answer() { val c = call ?: return; if (c.state != "incoming") return; sendTo(c.peer, JSONObject().put("t", "acc").put("cid", c.cid).put("q", if (CLEAR_VOICE) 1 else 0)); activate(c) }
+    fun answer() { val c = call ?: return; if (c.state != "incoming") return; sendTo(c.peer, JSONObject().put("t", "acc").put("cid", c.cid)); activate(c) }
     fun decline() { val c = call ?: return; if (c.state != "incoming") return; sendTo(c.peer, JSONObject().put("t", "rej").put("cid", c.cid)); end(c, "Declined") }
     fun hangUp() { val c = call ?: return; if (c.state == "ended") return; sendTo(c.peer, bye(c)); end(c, if (c.state == "active") "Call ended" else "Cancelled") }
     fun setMuted(on: Boolean) { call?.muted = on; host.meshChanged() }
@@ -260,15 +256,15 @@ object Mesh {
             "inv" -> {
                 if (c != null && c.cid == cid) return                                   // duplicate
                 if (c != null && c.state != "ended") { sendTo(src, JSONObject().put("t", "busy").put("cid", cid)); return }
-                val n = Call(cid, src, name.ifEmpty { "Someone" }, false); call = n; n.wide = b.optInt("q") == 1
+                val n = Call(cid, src, name.ifEmpty { "Someone" }, false); call = n
                 synchronized(jb) { jb.clear() }
-                if (!ringIncoming && host.canAutoAnswer()) { n.autoAnswered = true; sendTo(src, JSONObject().put("t", "acc").put("cid", cid).put("q", if (CLEAR_VOICE) 1 else 0)); activate(n); return }
+                if (!ringIncoming && host.canAutoAnswer()) { n.autoAnswered = true; sendTo(src, JSONObject().put("t", "acc").put("cid", cid)); activate(n); return }
                 sendTo(src, JSONObject().put("t", "ring").put("cid", cid))
                 changed(n)
                 host.meshLater(45_000) { if (call === n && n.state == "incoming") end(n, "Missed call") }
             }
             "ring" -> if (c != null && c.cid == cid && c.state == "calling") { c.state = "ringing"; changed(c) }
-            "acc" -> if (c != null && c.cid == cid && c.outgoing && (c.state == "calling" || c.state == "ringing")) { c.wide = b.optInt("q") == 1; activate(c) }
+            "acc" -> if (c != null && c.cid == cid && c.outgoing && (c.state == "calling" || c.state == "ringing")) activate(c)
             "rej" -> if (c != null && c.cid == cid) end(c, "Declined")
             "busy" -> if (c != null && c.cid == cid) end(c, "Busy: they're in another call")
             "bye" -> if (c != null && c.cid == cid) end(c, if (c.state == "active") "Call ended" else if (c.outgoing) "Call ended" else "Missed call")
@@ -281,7 +277,6 @@ object Mesh {
         if (c.outgoing && (c.state == "calling" || c.state == "ringing")) host.runMain { activate(c) }   // their "accept" was lost: voice means they answered
         if (c.state != "active") return
         c.lastHeard = now()
-        if (block.size == FRAME) c.wide = true                                 // they send the clear format, so they can take it too
         synchronized(jb) { jb[seq] = block }
     }
 
@@ -291,24 +286,17 @@ object Mesh {
         val audio = host.callAudio()
         Thread({ player(c, audio) }, "call-play").apply { isDaemon = true; start() }
         c.micOk = try {
-            audio.startMic { pcm -> if (call === c && c.state == "active") { sendVoice(c, pack(c, if (c.muted) ShortArray(FRAME) else pcm)) } }          // sent straight from the mic thread: a busy screen can't delay the voice
+            audio.startMic { pcm -> if (call === c && c.state == "active") { val blk = Adpcm.encodeBlock(if (c.muted) ShortArray(FRAME) else pcm, 1); sendVoice(c, blk) } }          // sent straight from the mic thread: a busy screen can't delay the voice
         } catch (_: Exception) { false }
         if (!c.micOk) startSilence(c)          // keep the link alive so they still hear that we're here (and we hear them)
         changed(c); updateBusy()
     }
     /** Without a microphone, still send silent blocks so the other side knows the call is alive. */
     private fun startSilence(c: Call) {
-        val blk = pack(c, ShortArray(FRAME))
+        val blk = Adpcm.encodeBlock(ShortArray(FRAME), 1)
         fun tick() { if (call === c && c.state == "active") { sendVoice(c, blk); host.meshLater(64) { tick() } } }
         tick()
     }
-    /**
-     * 8-bit µ-law (what phone lines use) when the other side can read it: 16 kHz, 1025 bytes a block, and unlike the 4-bit ADPCM it has no
-     * hiss and no restart click every 64 ms. Otherwise the old 4-bit ADPCM (516 bytes). The two are told apart by block size.
-     */
-    private fun pack(c: Call, pcm: ShortArray): ByteArray = if (c.wide) Ulaw.encode(pcm) else Adpcm.encodeBlock(pcm, 1)
-    private fun unpack(b: ByteArray): ShortArray = if (b.size == FRAME) Ulaw.decode(b) else Adpcm.decodeBlock(b, 1)
-
     private fun sendVoice(c: Call, blk: ByteArray) {
         if (c.state != "active") return
         val d = c.peer.toByteArray(Charsets.UTF_8); val s = host.myId.toByteArray(Charsets.UTF_8)
@@ -355,7 +343,7 @@ object Mesh {
                     last = null
                     continue
                 }
-                val pcm = unpack(b); next++
+                val pcm = Adpcm.decodeBlock(b, 1); next++
                 over = if (synchronized(jb) { jb.size } > target + 2) over + 1 else 0
                 if (over > 20) { synchronized(jb) { jb.remove(next) }; next++; over = 0 }     // trim built-up delay gently
                 if (++good > 150) { good = 0; if (target > 3) target-- }
@@ -383,33 +371,5 @@ object Mesh {
         }
         if (reach.values.removeAll { t - it.seen > 120_000 }) host.meshChanged()
         host.meshLater(1000) { watch() }
-    }
-}
-
-/** G.711 µ-law: 16-bit sample <-> 1 byte. */
-object Ulaw {
-    fun encode(pcm: ShortArray): ByteArray {
-        val o = ByteArray(pcm.size)
-        for (i in pcm.indices) {
-            var v = pcm[i].toInt(); val neg = v < 0
-            if (neg) v = -v
-            if (v > 32635) v = 32635
-            v += 132
-            var e = 7; var mask = 0x4000
-            while (e > 0 && (v and mask) == 0) { e--; mask = mask shr 1 }
-            val m = (v shr (e + 3)) and 0x0F
-            o[i] = ((if (neg) 0x80 else 0) or (e shl 4) or m).inv().toByte()
-        }
-        return o
-    }
-    fun decode(b: ByteArray): ShortArray {
-        val o = ShortArray(b.size)
-        for (i in b.indices) {
-            val u = b[i].toInt().inv() and 0xFF
-            val e = (u shr 4) and 7; val m = u and 0x0F
-            val v = (((m shl 3) + 132) shl e) - 132
-            o[i] = (if (u and 0x80 != 0) -v else v).toShort()
-        }
-        return o
     }
 }

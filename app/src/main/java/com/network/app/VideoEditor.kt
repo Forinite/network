@@ -149,7 +149,7 @@ private fun clock(ms: Long) = "%d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms
     val ctx = LocalContext.current
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) VideoEditor.open(ctx, u) }
     Column(Modifier.fillMaxSize()) {
-        Header("Video editor", null, back)
+        Header("Video editor", "Trim, split and rearrange", back)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
             OutlinedButton({ pick.launch(arrayOf("video/*")) }, Modifier.fillMaxWidth(), enabled = !VideoEditor.busy) {
                 Icon(Icons.Filled.Movie, null); Spacer(Modifier.width(8.dp)); Text(if (VideoEditor.uri == null) "Choose a video" else "Choose another video")

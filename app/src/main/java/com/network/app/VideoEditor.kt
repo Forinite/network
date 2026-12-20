@@ -1,6 +1,7 @@
 package com.network.app
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Handler
@@ -9,9 +10,13 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -20,21 +25,36 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
+import androidx.media3.effect.Crop
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.Effects
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -46,6 +66,11 @@ object VideoEditor {
     var uri by mutableStateOf<Uri?>(null)
     var stem = "video"
     var duration = 0L
+    var vw = 0; var vh = 0                                   // picture size as it is shown (after rotation)
+    /** Frame crop applied to the whole video: "Original" or an aspect ratio like "9:16". */
+    var cropMode by mutableStateOf("Original")
+    var cropShift by mutableFloatStateOf(0.5f)               // where the crop window sits along the side that is cut (0 to 1)
+    val cropModes = listOf("Original", "1:1", "9:16", "16:9", "4:5", "3:4")
     var clips by mutableStateOf<List<Clip>>(emptyList())
     var selected by mutableIntStateOf(0)
     private var history by mutableStateOf<List<List<Clip>>>(emptyList())
@@ -64,7 +89,16 @@ object VideoEditor {
             var name = "video"
             c.contentResolver.query(u, null, null, null, null)?.use { if (it.moveToFirst()) name = it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) }
             val r = MediaMetadataRetriever()
-            val d = try { r.setDataSource(c, u); r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L } finally { r.release() }
+            var w = 0; var hh = 0
+            val d = try {
+                r.setDataSource(c, u)
+                w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                hh = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                if (rot == 90 || rot == 270) { val t = w; w = hh; hh = t }
+                r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
+            } finally { r.release() }
+            vw = w; vh = hh; cropMode = "Original"; cropShift = 0.5f
             if (d < SHORTEST) { message = "Couldn't read that video"; return }
             stem = name.substringBeforeLast('.', name).replace('/', '_').take(60)
             duration = d; clips = listOf(Clip(0, d)); selected = 0; history = emptyList(); result = null; message = ""; uri = u
@@ -102,6 +136,19 @@ object VideoEditor {
         if (new != clips[selected]) change(clips.toMutableList().apply { this[selected] = new }, selected)
     }
 
+    /** The part of the picture that is kept, as fractions of its width and height: left, top, right, bottom. Null when nothing is cropped. */
+    fun cropBox(): FloatArray? {
+        if (cropMode == "Original" || vw <= 0 || vh <= 0) return null
+        val (a, b) = cropMode.split(":").map { it.toFloat() }
+        val want = a / b; val have = vw.toFloat() / vh
+        return if (want < have) { val cw = want / have; val l = (1f - cw) * cropShift; floatArrayOf(l, 0f, l + cw, 1f) }
+        else { val ch = have / want; val t = (1f - ch) * cropShift; floatArrayOf(0f, t, 1f, t + ch) }
+    }
+    private fun cropEffects(): List<Effect> {
+        val k = cropBox() ?: return emptyList()
+        return listOf(Crop(-1f + 2f * k[0], -1f + 2f * k[2], 1f - 2f * k[3], 1f - 2f * k[1]))      // left, right, bottom, top in -1..1
+    }
+
     fun item(u: Uri, c: Clip): MediaItem = MediaItem.Builder().setUri(u)
         .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder().setStartPositionMs(c.from).setEndPositionMs(c.to).build()).build()
 
@@ -112,7 +159,8 @@ object VideoEditor {
         val f = File(File(app.filesDir, "in").apply { mkdirs() }, "${UUID.randomUUID().toString().take(8)}_${stem}_edited.mp4")
         busy = true; progress = 0; result = null; message = ""; output = f
         try {
-            val pieces = clips.map { EditedMediaItem.Builder(item(u, it)).build() }
+            val fx = cropEffects()
+            val pieces = clips.map { EditedMediaItem.Builder(item(u, it)).setEffects(Effects(emptyList(), fx)).build() }
             val composition = Composition.Builder(listOf(EditedMediaItemSequence(pieces))).build()
             val t = Transformer.Builder(app).addListener(object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
@@ -149,7 +197,7 @@ private fun clock(ms: Long) = "%d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms
     val ctx = LocalContext.current
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) VideoEditor.open(ctx, u) }
     Column(Modifier.fillMaxSize()) {
-        Header("Video editor", "Trim, split and rearrange", back)
+        Header("Video editor", "Timeline, trim, split, rearrange, crop", back)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
             OutlinedButton({ pick.launch(arrayOf("video/*")) }, Modifier.fillMaxWidth(), enabled = !VideoEditor.busy) {
                 Icon(Icons.Filled.Movie, null); Spacer(Modifier.width(8.dp)); Text(if (VideoEditor.uri == null) "Choose a video" else "Choose another video")
@@ -182,7 +230,11 @@ private fun clock(ms: Long) = "%d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms
     }
     LaunchedEffect(VideoEditor.busy) { if (VideoEditor.busy) player.pause() }
 
-    AndroidView({ c -> PlayerView(c).apply { useController = false; this.player = player } }, Modifier.fillMaxWidth().height(230.dp).padding(top = 8.dp))
+    val thumbs = rememberThumbs(u, VideoEditor.duration)
+    Box(Modifier.fillMaxWidth().height(230.dp).padding(top = 8.dp)) {
+        AndroidView({ c -> PlayerView(c).apply { useController = false; this.player = player } }, Modifier.fillMaxSize())
+        CropOverlay()
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         IconButton({ if (player.isPlaying) player.pause() else { if (head >= total - 100) seek(0); player.play() } }) {
             Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, "Play or pause")
@@ -191,17 +243,9 @@ private fun clock(ms: Long) = "%d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms
         Spacer(Modifier.weight(1f))
         TextButton({ VideoEditor.undo() }, enabled = VideoEditor.canUndo && !VideoEditor.busy) { Text("Undo") }
     }
-    Slider(head.coerceIn(0, total).toFloat(), { dragging = true; player.pause(); seek(it.toLong()) }, valueRange = 0f..total.coerceAtLeast(1).toFloat(), onValueChangeFinished = { dragging = false })
-    // the timeline: tap a piece to select it
-    Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        clips.forEachIndexed { i, c ->
-            val on = i == VideoEditor.selected
-            Box(Modifier.weight(c.length.toFloat().coerceAtLeast(total / 25f)).fillMaxHeight().background(if (on) cs.primary else cs.secondaryContainer)
-                .border(1.dp, cs.outline).clickable { VideoEditor.selected = i; player.pause(); seek(clips.take(i).sumOf { it.length }) }, contentAlignment = Alignment.Center) {
-                Text("${i + 1}", color = if (on) cs.onPrimary else cs.onSecondaryContainer, fontWeight = FontWeight.Bold)
-            }
-        }
-    }
+    Timeline(thumbs, head, { t -> dragging = true; player.pause(); seek(t) }, { dragging = false }, { player.pause() })
+    Text("Drag along the strip to move through the video. Drag the ends of the selected piece to cut it shorter.", Modifier.padding(top = 4.dp),
+        style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
     Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
         FilledTonalButton({ player.pause(); VideoEditor.split(head) }, enabled = !VideoEditor.busy) { Icon(Icons.Filled.ContentCut, null); Spacer(Modifier.width(6.dp)); Text("Split") }
         IconButton({ VideoEditor.move(-1) }, enabled = VideoEditor.selected > 0 && !VideoEditor.busy) { Icon(Icons.Filled.ArrowBack, "Move piece earlier") }
@@ -210,9 +254,19 @@ private fun clock(ms: Long) = "%d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms
     }
     val piece = clips.getOrNull(VideoEditor.selected) ?: return
     var range by remember(piece, VideoEditor.selected) { mutableStateOf(piece.from.toFloat()..piece.to.toFloat()) }
-    Text("Trim piece ${VideoEditor.selected + 1}: ${clock(range.start.toLong())} to ${clock(range.endInclusive.toLong())} of the original", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
+    Text("Fine trim of piece ${VideoEditor.selected + 1}: ${clock(range.start.toLong())} to ${clock(range.endInclusive.toLong())} of the original (can also lengthen it)", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
     RangeSlider(range, { range = it }, valueRange = 0f..VideoEditor.duration.toFloat(), enabled = !VideoEditor.busy,
         onValueChangeFinished = { player.pause(); VideoEditor.trim(range.start.toLong(), range.endInclusive.toLong()) })
+    if (VideoEditor.vw > 0) {
+        Text("Crop the picture", Modifier.padding(top = 8.dp), fontWeight = FontWeight.Bold)
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            VideoEditor.cropModes.forEach { m -> FilterChip(VideoEditor.cropMode == m, { if (!VideoEditor.busy) { VideoEditor.cropMode = m; VideoEditor.result = null } }, { Text(m) }) }
+        }
+        if (VideoEditor.cropBox() != null) {
+            Text("Move the crop window", style = MaterialTheme.typography.bodySmall)
+            Slider(VideoEditor.cropShift, { VideoEditor.cropShift = it; VideoEditor.result = null }, enabled = !VideoEditor.busy)
+        }
+    }
     if (VideoEditor.busy) {
         LinearProgressIndicator(progress = { VideoEditor.progress / 100f }, Modifier.fillMaxWidth().padding(top = 8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) { Text("Exporting ${VideoEditor.progress}%"); TextButton({ VideoEditor.cancel() }) { Text("Cancel") } }
@@ -222,5 +276,105 @@ private fun clock(ms: Long) = "%d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms
             Button({ openFile(ctx, f.absolutePath) }) { Text("Play") }; Spacer(Modifier.width(8.dp))
             OutlinedButton({ AudioEditor.share(ctx, f, "Share video") }) { Text("Share") }
         }
+    }
+}
+
+/** Small pictures taken along the video, for the timeline. They fill in a few at a time while the editor is already usable. */
+@Composable private fun rememberThumbs(u: Uri, duration: Long): List<Bitmap?> {
+    val ctx = LocalContext.current; val n = 48
+    var list by remember(u) { mutableStateOf<List<Bitmap?>>(List(n) { null }) }
+    LaunchedEffect(u) {
+        withContext(Dispatchers.IO) {
+            val r = MediaMetadataRetriever()
+            try {
+                r.setDataSource(ctx, u)
+                val got = arrayOfNulls<Bitmap>(n)
+                for (k in 0 until n) {
+                    val t = (duration * (k + 0.5) / n).toLong() * 1000L
+                    val f = try { r.getFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) } catch (_: Exception) { null }
+                    got[k] = f?.let { b -> val h = 96; val w = (b.width * h / b.height.coerceAtLeast(1)).coerceAtLeast(1); if (b.height > h) Bitmap.createScaledBitmap(b, w, h, true) else b }
+                    if (k % 6 == 5 || k == n - 1) { val snap = got.toList(); withContext(Dispatchers.Main) { list = snap } }
+                }
+            } catch (_: Exception) {} finally { try { r.release() } catch (_: Exception) {} }
+        }
+    }
+    return list
+}
+
+/** Darkens what the crop will remove, on top of the preview. */
+@Composable private fun CropOverlay() {
+    val k = VideoEditor.cropBox() ?: return
+    val vw = VideoEditor.vw.toFloat(); val vh = VideoEditor.vh.toFloat()
+    Canvas(Modifier.fillMaxSize()) {
+        val s = minOf(size.width / vw, size.height / vh)                    // the picture is shown fitted inside the box
+        val w = vw * s; val h = vh * s; val x0 = (size.width - w) / 2f; val y0 = (size.height - h) / 2f
+        val l = x0 + k[0] * w; val t = y0 + k[1] * h; val r = x0 + k[2] * w; val b = y0 + k[3] * h
+        val dim = Color.Black.copy(alpha = 0.6f)
+        drawRect(dim, Offset(x0, y0), Size(l - x0, h))
+        drawRect(dim, Offset(r, y0), Size(x0 + w - r, h))
+        drawRect(dim, Offset(l, y0), Size(r - l, t - y0))
+        drawRect(dim, Offset(l, b), Size(r - l, y0 + h - b))
+        drawRect(Color.White, Offset(l, t), Size(r - l, b - t), style = Stroke(3f))
+    }
+}
+
+/**
+ * The edit as a filmstrip: each piece is as wide as it is long, filled with pictures from its part of the video. Drag on the strip to move
+ * the playhead, tap a piece to select it, and drag the yellow ends of the selected piece inwards to cut it.
+ */
+@Composable private fun Timeline(thumbs: List<Bitmap?>, head: Long, scrub: (Long) -> Unit, scrubEnd: () -> Unit, pause: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val clips = VideoEditor.clips; val total = VideoEditor.total.coerceAtLeast(1)
+    var width by remember { mutableIntStateOf(1) }
+    fun at(x: Float): Long = (x / width.coerceAtLeast(1) * total).toLong().coerceIn(0, total)
+    fun pick(t: Long) { VideoEditor.selected = VideoEditor.locate(t).first }
+    Box(Modifier.fillMaxWidth().padding(top = 4.dp).height(72.dp).onSizeChanged { width = it.width }
+        .pointerInput(total) { detectTapGestures { o -> val t = at(o.x); pick(t); scrub(t); scrubEnd() } }
+        .pointerInput(total) { detectHorizontalDragGestures(onDragEnd = { scrubEnd() }, onDragCancel = { scrubEnd() }) { change, _ -> change.consume(); val t = at(change.position.x); pick(t); scrub(t) } }) {
+        Row(Modifier.fillMaxSize()) {
+            clips.forEachIndexed { i, c ->
+                val on = i == VideoEditor.selected
+                Box(Modifier.weight(c.length.toFloat().coerceAtLeast(total / 40f)).fillMaxHeight().padding(horizontal = 1.dp).clipToBounds()
+                    .then(if (on) Modifier.border(2.dp, cs.primary) else Modifier)) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        val th = size.height.toInt(); val tw = (th * 16 / 9f).coerceAtLeast(1f)
+                        val count = Math.ceil((size.width / tw).toDouble()).toInt().coerceAtLeast(1)
+                        val each = size.width / count
+                        for (k in 0 until count) {
+                            val time = c.from + c.length * (k + 0.5f) / count
+                            val bmp = thumbs.getOrNull((time * thumbs.size / VideoEditor.duration.coerceAtLeast(1)).toInt().coerceIn(0, thumbs.size - 1))
+                            if (bmp != null) drawImage(bmp.asImageBitmap(), srcOffset = IntOffset.Zero, srcSize = IntSize(bmp.width, bmp.height),
+                                dstOffset = IntOffset((k * each).toInt(), 0), dstSize = IntSize(each.toInt() + 1, th))
+                            else drawRect(Color.DarkGray, Offset(k * each, 0f), Size(each + 1f, size.height))
+                        }
+                    }
+                    if (on && !VideoEditor.busy) TrimHandles(c) { pause() }
+                    Text("${i + 1}", Modifier.align(Alignment.TopStart).padding(3.dp).background(Color.Black.copy(alpha = 0.55f)).padding(horizontal = 4.dp),
+                        color = Color.White, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+        val x = (head.coerceIn(0, total).toFloat() / total * width).toInt()
+        Box(Modifier.offset { IntOffset(x - 1, 0) }.width(3.dp).fillMaxHeight().background(Color.White))
+    }
+}
+
+/** The two yellow ends of the selected piece. Dragging one inwards dims the part that will be cut; letting go applies it. */
+@Composable private fun BoxScope.TrimHandles(c: Clip, pause: () -> Unit) {
+    var w by remember { mutableIntStateOf(1) }
+    var a by remember(c) { mutableFloatStateOf(0f) }          // cut from the start, as a fraction of the piece
+    var z by remember(c) { mutableFloatStateOf(1f) }          // where the piece now ends
+    val minGap = (200f / c.length.coerceAtLeast(1)).coerceAtMost(0.5f)
+    val gold = Color(0xFFFFC107)
+    fun commit() { VideoEditor.trim(c.from + (a * c.length).toLong(), c.from + (z * c.length).toLong()) }
+    Box(Modifier.matchParentSize().onSizeChanged { w = it.width }) {
+        Canvas(Modifier.fillMaxSize()) {
+            drawRect(Color.Black.copy(alpha = 0.65f), Offset(0f, 0f), Size(a * size.width, size.height))
+            drawRect(Color.Black.copy(alpha = 0.65f), Offset(z * size.width, 0f), Size((1f - z) * size.width, size.height))
+        }
+        Box(Modifier.align(Alignment.CenterStart).offset { IntOffset((a * w).toInt(), 0) }.width(18.dp).fillMaxHeight().background(gold)
+            .pointerInput(c) { detectHorizontalDragGestures(onDragStart = { pause() }, onDragEnd = { commit() }, onDragCancel = { a = 0f; z = 1f }) { ch, dx -> ch.consume(); a = (a + dx / w.coerceAtLeast(1)).coerceIn(0f, z - minGap) } })
+        Box(Modifier.align(Alignment.CenterStart).offset { IntOffset((z * w).toInt() - 18.dp.roundToPx(), 0) }.width(18.dp).fillMaxHeight().background(gold)
+            .pointerInput(c) { detectHorizontalDragGestures(onDragStart = { pause() }, onDragEnd = { commit() }, onDragCancel = { a = 0f; z = 1f }) { ch, dx -> ch.consume(); z = (z + dx / w.coerceAtLeast(1)).coerceIn(a + minGap, 1f) } })
     }
 }

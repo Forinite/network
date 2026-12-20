@@ -6,6 +6,8 @@ on:
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
+permissions:
+  contents: write            # lets the job publish the APK to a GitHub Release
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -17,7 +19,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
       - run: gradle assembleRelease --no-daemon
+      # Main download: a GitHub Release. Release files don't count against the Actions artifact storage quota.
+      - name: Publish APK to the "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk network.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest network.apk --title "Latest build" --notes "Built from commit ${GITHUB_SHA::7}" --prerelease --target "$GITHUB_SHA"
+      # Optional extra copy. If the artifact quota is full this must not fail the build.
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: network-apk
           path: app/build/outputs/apk/release/app-release.apk

@@ -1,0 +1,42 @@
+name: Clean up old build files
+# Deletes build artifacts older than a day, and old finished workflow runs, so the storage quota doesn't fill up.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      all:
+        description: "Delete ALL artifacts, not just old ones"
+        type: boolean
+        default: false
+permissions:
+  actions: write
+  contents: read
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALL: ${{ inputs.all }}
+        run: |
+          cutoff=$(date -u -d '1 day ago' +%s)
+          gh api --paginate "repos/${{ github.repository }}/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | "\(.id) \(.created_at)"' | while read -r id created; do
+            if [ "$ALL" = "true" ] || [ "$(date -u -d "$created" +%s)" -lt "$cutoff" ]; then
+              echo "deleting artifact $id ($created)"
+              gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" || true
+            fi
+          done
+      - name: Delete old runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cutoff=$(date -u -d '7 days ago' +%s)
+          gh api --paginate "repos/${{ github.repository }}/actions/runs?per_page=100&status=completed" \
+            --jq '.workflow_runs[] | "\(.id) \(.created_at)"' | while read -r id created; do
+            if [ "$(date -u -d "$created" +%s)" -lt "$cutoff" ]; then
+              gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id" || true
+            fi
+          done

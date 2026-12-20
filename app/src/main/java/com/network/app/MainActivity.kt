@@ -342,6 +342,7 @@ private val palette = listOf(0xFF2563EB, 0xFF0E9F94, 0xFF7C3AED, 0xFFD97706, 0xF
                         "audio" -> AudioEditorScreen { extra = null }
                         "video" -> VideoEditorScreen { extra = null }
                         "status" -> StatusSaverScreen { extra = null }
+                        "social" -> SocialDownloaderScreen { extra = null }
                         else -> ExtrasTab { extra = it }
                     }
                     else -> MeTab()
@@ -1063,6 +1064,7 @@ private fun mmss(ms: Long): String { val s = ms / 1000; return "%d:%02d".format(
         Triple("fast", "High speed transfer", "Send big files straight to another phone over Wi-Fi") to Icons.Filled.Bolt,
         Triple("audio", "Audio editor", "Turn a video into an audio file") to Icons.Filled.ContentCut,
         Triple("video", "Video editor", "Timeline, trim, split, rearrange and crop a video") to Icons.Filled.Movie,
+        Triple("social", "Video downloader", "Save a video or its sound from YouTube, Facebook, TikTok or Instagram") to Icons.Filled.Download,
         Triple("status", "Status saver", "Save WhatsApp and WhatsApp Business statuses") to Icons.Filled.PhotoLibrary,
         Triple("friends", "Friends", "${Net.friends.size} friend${if (Net.friends.size == 1) "" else "s"} · ${Net.friends.keys.count { Net.online(it) }} in range") to Icons.Filled.People)
     Column(Modifier.fillMaxSize()) {

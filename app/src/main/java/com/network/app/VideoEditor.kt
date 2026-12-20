@@ -59,7 +59,7 @@ import java.io.File
 import java.util.UUID
 
 /** A piece of the source video, in milliseconds. The list of pieces, in order, is the edited video. */
-data class Clip(val from: Long, val to: Long) { val length get() = to - from }
+data class Clip(val from: Long, val to: Long, val crop: String = "Original", val shift: Float = 0.5f) { val length get() = to - from }
 
 /** Trim, split and rearrange one video. The source file is never changed; Export writes a new one. */
 object VideoEditor {
@@ -67,9 +67,7 @@ object VideoEditor {
     var stem = "video"
     var duration = 0L
     var vw = 0; var vh = 0                                   // picture size as it is shown (after rotation)
-    /** Frame crop applied to the whole video: "Original" or an aspect ratio like "9:16". */
-    var cropMode by mutableStateOf("Original")
-    var cropShift by mutableFloatStateOf(0.5f)               // where the crop window sits along the side that is cut (0 to 1)
+    // Each piece has its own frame crop: Clip.crop is "Original" or an aspect ratio like "9:16"; Clip.shift is where the window sits (0 to 1).
     val cropModes = listOf("Original", "1:1", "9:16", "16:9", "4:5", "3:4")
     var clips by mutableStateOf<List<Clip>>(emptyList())
     var selected by mutableIntStateOf(0)
@@ -98,7 +96,7 @@ object VideoEditor {
                 if (rot == 90 || rot == 270) { val t = w; w = hh; hh = t }
                 r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
             } finally { r.release() }
-            vw = w; vh = hh; cropMode = "Original"; cropShift = 0.5f
+            vw = w; vh = hh
             if (d < SHORTEST) { message = "Couldn't read that video"; return }
             stem = name.substringBeforeLast('.', name).replace('/', '_').take(60)
             duration = d; clips = listOf(Clip(0, d)); selected = 0; history = emptyList(); result = null; message = ""; uri = u
@@ -122,7 +120,7 @@ object VideoEditor {
         val (i, off) = locate(t); val c = clips[i]
         if (off < SHORTEST || c.length - off < SHORTEST) { message = "Move the playhead further from the edge of the piece"; return }
         message = ""
-        change(clips.toMutableList().apply { this[i] = Clip(c.from, c.from + off); add(i + 1, Clip(c.from + off, c.to)) }, i + 1)
+        change(clips.toMutableList().apply { this[i] = c.copy(to = c.from + off); add(i + 1, c.copy(from = c.from + off)) }, i + 1)
     }
     fun move(by: Int) {
         val j = selected + by
@@ -132,20 +130,24 @@ object VideoEditor {
     fun delete() { if (clips.size > 1) change(clips.filterIndexed { i, _ -> i != selected }, selected) }
     fun trim(from: Long, to: Long) {
         if (to - from < SHORTEST) return
-        val new = Clip(from, to)
+        val new = clips[selected].copy(from = from, to = to)
         if (new != clips[selected]) change(clips.toMutableList().apply { this[selected] = new }, selected)
     }
 
     /** The part of the picture that is kept, as fractions of its width and height: left, top, right, bottom. Null when nothing is cropped. */
-    fun cropBox(): FloatArray? {
-        if (cropMode == "Original" || vw <= 0 || vh <= 0) return null
-        val (a, b) = cropMode.split(":").map { it.toFloat() }
+    fun cropBox(c: Clip?): FloatArray? {
+        if (c == null || c.crop == "Original" || vw <= 0 || vh <= 0) return null
+        val (a, b) = c.crop.split(":").map { it.toFloat() }
         val want = a / b; val have = vw.toFloat() / vh
-        return if (want < have) { val cw = want / have; val l = (1f - cw) * cropShift; floatArrayOf(l, 0f, l + cw, 1f) }
-        else { val ch = have / want; val t = (1f - ch) * cropShift; floatArrayOf(0f, t, 1f, t + ch) }
+        return if (want < have) { val cw = want / have; val l = (1f - cw) * c.shift; floatArrayOf(l, 0f, l + cw, 1f) }
+        else { val ch = have / want; val t = (1f - ch) * c.shift; floatArrayOf(0f, t, 1f, t + ch) }
     }
-    private fun cropEffects(): List<Effect> {
-        val k = cropBox() ?: return emptyList()
+    /** Chooses the crop of the selected piece (one undo step). */
+    fun setCrop(mode: String) { val c = clips.getOrNull(selected) ?: return; if (c.crop != mode) change(clips.toMutableList().apply { this[selected] = c.copy(crop = mode, shift = 0.5f) }, selected) }
+    /** Slides the crop window of the selected piece (no undo step per tick, so dragging doesn't fill the history). */
+    fun setShift(v: Float) { val c = clips.getOrNull(selected) ?: return; clips = clips.toMutableList().apply { this[selected] = c.copy(shift = v) }; result = null }
+    private fun cropEffects(c: Clip): List<Effect> {
+        val k = cropBox(c) ?: return emptyList()
         return listOf(Crop(-1f + 2f * k[0], -1f + 2f * k[2], 1f - 2f * k[3], 1f - 2f * k[1]))      // left, right, bottom, top in -1..1
     }
 
@@ -159,8 +161,7 @@ object VideoEditor {
         val f = File(File(app.filesDir, "in").apply { mkdirs() }, "${UUID.randomUUID().toString().take(8)}_${stem}_edited.mp4")
         busy = true; progress = 0; result = null; message = ""; output = f
         try {
-            val fx = cropEffects()
-            val pieces = clips.map { EditedMediaItem.Builder(item(u, it)).setEffects(Effects(emptyList(), fx)).build() }
+            val pieces = clips.map { EditedMediaItem.Builder(item(u, it)).setEffects(Effects(emptyList(), cropEffects(it))).build() }
             val composition = Composition.Builder(listOf(EditedMediaItemSequence(pieces))).build()
             val t = Transformer.Builder(app).addListener(object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
@@ -220,7 +221,7 @@ private fun clock(ms: Long) = "%d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms
     var dragging by remember { mutableStateOf(false) }
     fun seek(t: Long) { val (i, off) = VideoEditor.locate(t); head = t; player.seekTo(i, off) }
     // the preview is a playlist of the pieces, so it shows the edit as it will be exported
-    LaunchedEffect(clips) { player.setMediaItems(clips.map { VideoEditor.item(u, it) }); player.prepare(); seek(head.coerceAtMost(total)) }
+    LaunchedEffect(clips.map { it.from to it.to }) { player.setMediaItems(clips.map { VideoEditor.item(u, it) }); player.prepare(); seek(head.coerceAtMost(total)) }
     LaunchedEffect(clips) {
         while (true) {
             playing = player.isPlaying
@@ -233,7 +234,7 @@ private fun clock(ms: Long) = "%d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms
     val thumbs = rememberThumbs(u, VideoEditor.duration)
     Box(Modifier.fillMaxWidth().height(230.dp).padding(top = 8.dp)) {
         AndroidView({ c -> PlayerView(c).apply { useController = false; this.player = player } }, Modifier.fillMaxSize())
-        CropOverlay()
+        CropOverlay(clips.getOrNull(VideoEditor.locate(head).first))
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         IconButton({ if (player.isPlaying) player.pause() else { if (head >= total - 100) seek(0); player.play() } }) {
@@ -258,13 +259,14 @@ private fun clock(ms: Long) = "%d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms
     RangeSlider(range, { range = it }, valueRange = 0f..VideoEditor.duration.toFloat(), enabled = !VideoEditor.busy,
         onValueChangeFinished = { player.pause(); VideoEditor.trim(range.start.toLong(), range.endInclusive.toLong()) })
     if (VideoEditor.vw > 0) {
-        Text("Crop the picture", Modifier.padding(top = 8.dp), fontWeight = FontWeight.Bold)
+        Text("Crop piece ${VideoEditor.selected + 1} (only this piece)", Modifier.padding(top = 8.dp), fontWeight = FontWeight.Bold)
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            VideoEditor.cropModes.forEach { m -> FilterChip(VideoEditor.cropMode == m, { if (!VideoEditor.busy) { VideoEditor.cropMode = m; VideoEditor.result = null } }, { Text(m) }) }
+            VideoEditor.cropModes.forEach { m -> FilterChip(piece.crop == m, { if (!VideoEditor.busy) VideoEditor.setCrop(m) }, { Text(m) }) }
         }
-        if (VideoEditor.cropBox() != null) {
+        if (VideoEditor.cropBox(piece) != null) {
             Text("Move the crop window", style = MaterialTheme.typography.bodySmall)
-            Slider(VideoEditor.cropShift, { VideoEditor.cropShift = it; VideoEditor.result = null }, enabled = !VideoEditor.busy)
+            Slider(piece.shift, { VideoEditor.setShift(it) }, enabled = !VideoEditor.busy)
+            Text("Pieces cropped to different shapes may show with bars when exported together.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
         }
     }
     if (VideoEditor.busy) {
@@ -302,8 +304,8 @@ private fun clock(ms: Long) = "%d:%02d.%d".format(ms / 60000, ms / 1000 % 60, ms
 }
 
 /** Darkens what the crop will remove, on top of the preview. */
-@Composable private fun CropOverlay() {
-    val k = VideoEditor.cropBox() ?: return
+@Composable private fun CropOverlay(c: Clip?) {
+    val k = VideoEditor.cropBox(c) ?: return
     val vw = VideoEditor.vw.toFloat(); val vh = VideoEditor.vh.toFloat()
     Canvas(Modifier.fillMaxSize()) {
         val s = minOf(size.width / vw, size.height / vh)                    // the picture is shown fitted inside the box

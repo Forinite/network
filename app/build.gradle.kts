@@ -10,7 +10,6 @@ android {
         applicationId = "com.network.app"
         minSdk = 26
         targetSdk = 34
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }       // the downloader brings Python; keep only phone chips so the app stays smaller
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionCode = run
         versionName = "1.$run"
@@ -23,7 +22,6 @@ android {
     }
     buildTypes { release { signingConfig = signingConfigs.getByName("main"); isMinifyEnabled = false } }
     buildFeatures { compose = true }
-    packaging { jniLibs { useLegacyPackaging = true } }                // the downloader's program files must be unpacked on install
     lint { checkReleaseBuilds = false }       // media3 marks parts of its API "unstable" for lint only
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
@@ -39,8 +37,6 @@ dependencies {
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
-    implementation("io.github.junkfood02.youtubedl-android:library:0.17.4")
-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.17.4")
     implementation("androidx.media3:media3-transformer:1.4.1")
     implementation("androidx.media3:media3-effect:1.4.1")
 }

@@ -2,6 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("com.chaquo.python")
 }
 android {
     namespace = "com.network.app"
@@ -10,6 +11,7 @@ android {
         applicationId = "com.network.app"
         minSdk = 26
         targetSdk = 34
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }       // Python for Android supports these on Python 3.11
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionCode = run
         versionName = "1.$run"
@@ -26,6 +28,26 @@ android {
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
+// The video downloader (src/main/python/dl.py). The packages are fetched once, while the app is being built, and packed inside it.
+// --no-deps because some packages these ones list (aiohttp, nodejs-wheel) have no Android version; the small folders aiohttp/ and nodejs_wheel/
+// in src/main/python stand in for the parts pytubefix only imports, and the remaining dependencies are listed here by hand.
+chaquopy {
+        defaultConfig {
+            version = "3.11"
+            pip {
+                options("--no-deps")
+                install("yt-dlp")
+                install("pytubefix")
+                install("gallery-dl")
+                install("instaloader")
+                install("requests")
+                install("urllib3")
+                install("certifi")
+                install("idna")
+                install("charset-normalizer")
+            }
+        }
+    }
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.material3:material3")

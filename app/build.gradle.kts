@@ -24,19 +24,21 @@ android {
     }
     buildTypes { release { signingConfig = signingConfigs.getByName("main"); isMinifyEnabled = false } }
     buildFeatures { compose = true }
-    lint { checkReleaseBuilds = false }       // media3 marks parts of its API "unstable" for lint only
+    lint { checkReleaseBuilds = false }
+    androidResources { noCompress += listOf("onnx") }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
-// The video downloader (src/main/python/dl.py). The packages are fetched once, while the app is being built, and packed inside it.
-// --no-deps because some packages these ones list (aiohttp, nodejs-wheel) have no Android version; the small folders aiohttp/ and nodejs_wheel/
-// in src/main/python stand in for the parts pytubefix only imports, and the remaining dependencies are listed here by hand.
+// The video downloader (src/main/python/dl.py). The newest tools are fetched while the app is being built and packed inside it, and the app can
+// fetch newer ones for itself later. --no-deps because some packages these ones list have no Android version; dl.py stands in for what
+// pytubefix only imports, and the other dependencies are listed by hand. yt-dlp-ejs holds the scripts that solve YouTube's checks.
 chaquopy {
         defaultConfig {
             version = "3.11"
             pip {
                 options("--no-deps")
                 install("yt-dlp")
+                install("yt-dlp-ejs")
                 install("pytubefix")
                 install("gallery-dl")
                 install("instaloader")
@@ -57,8 +59,4 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
-    implementation("androidx.media3:media3-exoplayer:1.4.1")
-    implementation("androidx.media3:media3-ui:1.4.1")
-    implementation("androidx.media3:media3-transformer:1.4.1")
-    implementation("androidx.media3:media3-effect:1.4.1")
 }

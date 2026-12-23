@@ -1178,7 +1178,7 @@ object Net : LanHost, MeshHost {
     override fun meshBusy(on: Boolean) { voiceBusy = on; updateQuiet() }
     /** Calls and high speed transfers: stop searching (it steals radio time) and keep the CPU awake with the screen off. */
     fun updateQuiet() {
-        val on = voiceBusy || HighSpeed.busy || WebShare.running
+        val on = voiceBusy || HighSpeed.busy || WebShare.running || Cast.state == "live"
         if (on == Lan.quiet) return
         Lan.quiet = on
         try {
@@ -1198,6 +1198,7 @@ object Net : LanHost, MeshHost {
                 if (m.optString("g").isEmpty() && m.optString("to") == myId) { handle(src, o); Mesh.sendData(src, JSONObject().put("k", "mack").put("id", m.getString("id"))) }
             }
             "hs" -> HighSpeed.onData(src, o)
+            "cast" -> Cast.onData(src, o)
             "upd" -> Updates.onData(src, o)
             "mack" -> msgs[o.getString("id")]?.let { if (!it.optBoolean("sent")) { it.put("sent", true); touch() } }
         }

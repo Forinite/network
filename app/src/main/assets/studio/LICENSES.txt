@@ -1,0 +1,5 @@
+The studio includes these free components:
+Mediabunny and its AAC encoder (MPL-2.0) https://mediabunny.dev
+ONNX Runtime Web (MIT) https://github.com/microsoft/onnxruntime
+U²-Net, small version (Apache-2.0) https://github.com/xuebinqin/U-2-Net
+Preact, Preact Signals, Immer, perfect-freehand (MIT); Lucide icons (ISC)

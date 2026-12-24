@@ -118,7 +118,6 @@ object ShareTargets {
     }
 }
 
-private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LONG).show()
 
 /** Shown when the person picked Network (or a group row) in another app's share sheet. */
 @Composable fun ShareScreen(sh: Incoming.Share, openGroup: (String) -> Unit, done: () -> Unit) {
@@ -204,7 +203,7 @@ private fun toast(c: Context, s: String) = Toast.makeText(c, s, Toast.LENGTH_LON
     Column(Modifier.fillMaxSize()) {
         Header("Play in a media group", fileName, done)
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp)) {
-            if (rooms.isEmpty()) item { Empty(Icons.Filled.MusicNote, "No media group yet", "Create one, and ask the others to join it. Then open the audio again.") }
+            if (rooms.isEmpty()) item { Empty(Icons.Filled.MusicNote, "No media groups yet", "Create one and invite people nearby.") }
             items(rooms, key = { it.getString("id") }) { g ->
                 val gid = g.getString("id"); val here = Net.presentOthers(gid).size
                 Panel(Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable {

@@ -1,5 +1,12 @@
 package com.network.app
 
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.BorderStroke
 import android.content.Context
 import android.content.Intent
 import android.media.MediaCodec
@@ -154,25 +161,38 @@ object AudioEditor {
 
 @Composable fun AudioEditorScreen(back: () -> Unit) {
     val ctx = LocalContext.current; val cs = MaterialTheme.colorScheme
+    val amber = Color(0xFFD97706)
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) AudioEditor.convert(ctx, u) }
     Column(Modifier.fillMaxSize()) {
-        Header("Audio editor", "Video to audio", back)
+        Header("Audio editor", "Turn a video into an audio file", back)
         Column(Modifier.padding(horizontal = 16.dp)) {
-            Button({ pick.launch(arrayOf("video/*")) }, Modifier.fillMaxWidth(), enabled = !AudioEditor.busy) {
-                Icon(Icons.Filled.Movie, null); Spacer(Modifier.width(8.dp)); Text("Choose a video")
+            Surface(onClick = { if (!AudioEditor.busy) pick.launch(arrayOf("video/*")) }, shape = RoundedCornerShape(20.dp), color = cs.surface,
+                border = BorderStroke(1.dp, cs.outlineVariant), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(vertical = 32.dp, horizontal = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconTile(Icons.Filled.Audiotrack, amber.copy(alpha = 0.12f), amber, 64.dp)
+                    Spacer(Modifier.height(14.dp))
+                    if (AudioEditor.busy) {
+                        Text("Taking out the sound…", style = MaterialTheme.typography.titleMedium)
+                        LinearProgressIndicator(progress = { AudioEditor.progress }, Modifier.fillMaxWidth().padding(top = 14.dp).height(6.dp).clip(CircleShape), color = amber, trackColor = amber.copy(alpha = 0.15f))
+                        TextButton({ AudioEditor.cancel() }, Modifier.padding(top = 6.dp)) { Text("Cancel") }
+                    } else {
+                        Text("Choose a video", style = MaterialTheme.typography.titleMedium)
+                        Text("Get its sound as an audio file", Modifier.padding(top = 2.dp), style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                    }
+                }
             }
-            if (AudioEditor.busy) { Text("Converting…", Modifier.padding(top = 12.dp)); LinearProgressIndicator(progress = { AudioEditor.progress }, Modifier.fillMaxWidth().padding(top = 8.dp)); TextButton({ AudioEditor.cancel() }) { Text("Cancel") } }
             if (AudioEditor.error.isNotEmpty()) Text(AudioEditor.error, Modifier.padding(top = 12.dp), color = cs.error)
             AudioEditor.result?.let { f ->
-                Panel(Modifier.fillMaxWidth().padding(top = 16.dp)) {
-                    Column(Modifier.padding(14.dp)) {
-                        Text(f.name.substringAfter('_'), fontWeight = FontWeight.Bold)
-                        Text(sizeText(f.length()) + if (AudioEditor.savedIn.isNotEmpty()) " · saved in ${AudioEditor.savedIn.substringBeforeLast('/')}" else " · use Share to keep a copy",
-                            style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                        Row(Modifier.padding(top = 8.dp)) {
-                            Button({ openFile(ctx, f.absolutePath) }) { Text("Play") }; Spacer(Modifier.width(8.dp))
-                            OutlinedButton({ AudioEditor.share(ctx, f) }) { Text("Share") }
+                Section("Ready")
+                Group {
+                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconTile(Icons.Filled.MusicNote, amber.copy(alpha = 0.12f), amber, 44.dp); Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(f.name.substringAfter('_'), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(sizeText(f.length()) + if (AudioEditor.savedIn.isNotEmpty()) " · Saved" else "", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                         }
+                        IconButton({ openFile(ctx, f.absolutePath) }) { Icon(Icons.Filled.PlayArrow, "Play") }
+                        IconButton({ AudioEditor.share(ctx, f) }) { Icon(Icons.Filled.Share, "Share") }
                     }
                 }
             }

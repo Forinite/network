@@ -307,7 +307,7 @@ object WebShare {
     var files by remember { mutableStateOf<List<Uri>>(emptyList()) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { files = it }
     Column(Modifier.fillMaxSize()) {
-        Header("Share by camera", "They only need their phone camera", back)
+        Header("Share by camera", "Give the app or files with a QR code", back)
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             if (!WebShare.running) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { Checkbox(withApp, { withApp = it }); Text("Include the Network app") }
@@ -338,7 +338,7 @@ object WebShare {
                     Text(if (wifi != null) "Step 2: scan to get the files" else "Be on the same Wi-Fi as me, then scan", fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
                     QrBox(link)
                     Text(link, style = MaterialTheme.typography.bodySmall)
-                    Text("Page not loading? On their phone, stay connected to this Wi-Fi even if it says there's no internet, and turn mobile data off for a moment.",
+                    Text("Not loading? Stay on this Wi-Fi even if it says no internet, and turn mobile data off.",
                         Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                     if (wifi != null) TextButton({ WebShare.step2 = false; WebShare.many = true }) { Text("Back to step 1") }
                 }

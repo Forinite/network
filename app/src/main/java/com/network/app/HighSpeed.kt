@@ -20,6 +20,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.font.FontWeight
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.DataInputStream
@@ -89,8 +90,8 @@ object HighSpeed {
         items = list; chat = inChat; update = version; begin(s, to, true)
         val info = JSONObject().put("name", Net.myName).put("n", list.size).put("bytes", list.sumOf { it.size }).put("chat", inChat).put("update", version)
         if (!tell(to, "offer", s, info)) { finish(s, "That device isn't connected"); return }
-        status = "Waiting for them to accept…"
-        timeout(s, 60_000, "No answer. The other device needs this version of Network")
+        status = "Waiting for ${Mesh.reachable()[to]?.first ?: "them"}…"
+        timeout(s, 60_000, "No answer")
     }
 
     /** A "hs" message from the mesh (main thread). */
@@ -103,17 +104,19 @@ object HighSpeed {
                 if (Updates.expecting(src, of.update)) { offer = of; accept() } else tell(src, "no", s)
                 return
             }
-            offer = of; Net.notify("High speed transfer", "${of.name} wants to send you ${of.files} file(s). Open Network to accept")
+            // from a private chat: accepted straight away, like any other file in a chat (needs Wi-Fi on, otherwise we ask)
+            if (of.chat && wifiOn(Net.app)) { offer = of; accept(); Net.notify(of.name, "Sending you ${of.files} file${if (of.files == 1) "" else "s"}"); return }
+            offer = of; Net.notify(of.name, "Wants to send you ${of.files} file${if (of.files == 1) "" else "s"} (${sizeText(of.bytes)})")
             h.postDelayed({ if (offer === of) offer = null }, 58_000)
             return
         }
         if (op == "stop" && offer?.sid == s) { offer = null; return }
         if (!busy || s != sid || src != peer) return
         when (op) {
-            "no" -> finish(s, "They declined or are busy", false)
-            "stop" -> finish(s, "The other side cancelled", false)
+            "no" -> finish(s, "Declined", false)
+            "stop" -> finish(s, "Cancelled", false)
             "yes" -> if (sending && !started) {
-                started = true; status = "Setting up a direct link…"
+                started = true; status = "Connecting…"
                 if (o.optBoolean("pc")) serve(s, "", "") else host(s)      // a PC can't join a Wi-Fi Direct group: use the shared network
             }
             "go" -> if (!sending && !started) { started = true; status = "Connecting…"; Thread { receive(s, o) }.start() }
@@ -203,7 +206,7 @@ object HighSpeed {
                 }
                 din.readByte()                  // the receiver has everything
                 h.post { finish(s, DONE) }
-            } catch (_: Exception) { h.post { finish(s, "Transfer failed. Keep Wi-Fi on. For a PC, use the same Wi-Fi or this phone's hotspot") } }
+            } catch (_: Exception) { h.post { finish(s, "Transfer failed. Keep Wi-Fi on and stay close") } }
         }.start()
     }
 
@@ -258,7 +261,7 @@ object HighSpeed {
             h.post { Net.notify("High speed transfer", "Received ${got.size} file(s)"); finish(s, DONE) }
         } catch (_: Exception) {
             part?.delete()
-            h.post { finish(s, "Couldn't complete the transfer. Keep Wi-Fi on. For a PC, use the same Wi-Fi or this phone's hotspot") }
+            h.post { finish(s, "Transfer failed. Keep Wi-Fi on and stay close") }
         }
     }
 
@@ -281,34 +284,53 @@ object HighSpeed {
 /** Accept / decline, shown wherever you are in the app. */
 @Composable fun HighSpeedPrompt() {
     val o = HighSpeed.offer ?: return
-    AlertDialog(onDismissRequest = {}, title = { Text("High speed transfer") },
-        text = { Text("${o.name} wants to send you ${o.files} file(s), ${sizeText(o.bytes)}.") },
-        confirmButton = { TextButton({ HighSpeed.accept() }) { Text("Accept") } },
+    val gate = LocalNeeds.current
+    AlertDialog(onDismissRequest = {}, icon = { Icon(Icons.Filled.Bolt, null) }, title = { Text("${o.name} wants to send you files") },
+        text = { Text("${o.files} file${if (o.files == 1) "" else "s"} · ${sizeText(o.bytes)}") },
+        confirmButton = { TextButton({ gate.ask(listOf(Need.WIFI), "Wi-Fi is needed to receive") { HighSpeed.accept() } }) { Text("Accept") } },
         dismissButton = { TextButton({ HighSpeed.decline() }) { Text("Decline") } })
 }
 
+/** Live card for a running fast transfer. */
+@Composable fun HighSpeedCard(modifier: Modifier = Modifier) {
+    rv(); if (!HighSpeed.busy) return
+    val cs = MaterialTheme.colorScheme
+    val x = Net.xfers.values.lastOrNull { it.optBoolean("hs") && it.optString("state") == "active" }
+    Panel(modifier.fillMaxWidth()) {
+        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconTile(Icons.Filled.Bolt, cs.primaryContainer, cs.primary, 40.dp); Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(x?.optString("name") ?: HighSpeed.status, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Small(if (x != null) "${x.optInt("pct")}% · ${x.optString("note")}" else HighSpeed.status)
+                if (x != null) LinearProgressIndicator(progress = { x.optInt("pct") / 100f }, Modifier.fillMaxWidth().padding(top = 8.dp))
+            }
+            IconButton({ HighSpeed.cancel() }) { Icon(Icons.Filled.Close, "Cancel") }
+        }
+    }
+}
+
 @Composable fun HighSpeedScreen(back: () -> Unit) {
-    val v = Net.ver; val cs = MaterialTheme.colorScheme
+    val v = Net.ver; val cs = MaterialTheme.colorScheme; val gate = LocalNeeds.current
     var to by remember { mutableStateOf("") }
     val people = Mesh.reachable()
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us -> if (us.isNotEmpty()) HighSpeed.send(to, us) }
     Column(Modifier.fillMaxSize()) {
-        Header("High speed transfer", "Direct phone to phone over Wi-Fi", back)
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-            Text("Turn Wi-Fi on for both phones and keep them close. No internet or router is needed.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-            Section("Send to")
-            if (people.isEmpty()) Text("Nobody is connected yet")
-            people.forEach { (id, p) ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(to == id, { to = id }); Text(p.first)
+        Header("High speed transfer", "Phone to phone over Wi-Fi", back)
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+            HighSpeedCard(Modifier.padding(bottom = 8.dp))
+            if (!HighSpeed.busy && HighSpeed.status.isNotEmpty()) Small(HighSpeed.status, Modifier.padding(4.dp))
+            Section("Choose who gets it")
+            if (people.isEmpty()) Empty(Icons.Filled.People, "Nobody connected", "People show up here when they're nearby.")
+            else Group {
+                people.entries.forEachIndexed { i, (id, p) ->
+                    if (i > 0) RowDivider()
+                    ListRow(p.first, if (p.second <= 1) "Nearby" else "Through others", { to = id }, leading = { Avatar(p.first, 40.dp, true) }) { RadioButton(to == id, { to = id }) }
                 }
             }
-            Button({ pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth().padding(top = 12.dp), enabled = !HighSpeed.busy && to in people) {
-                Icon(Icons.Filled.Bolt, null); Spacer(Modifier.width(8.dp)); Text("Choose files and send")
-            }
-            if (HighSpeed.status.isNotEmpty()) Text(HighSpeed.status, Modifier.padding(top = 10.dp))
-            if (v >= 0 && HighSpeed.busy) OutlinedButton({ HighSpeed.cancel() }) { Text("Cancel") }
-            Transfers()
+        }
+        Button({ gate.ask(listOf(Need.WIFI), "Turn on Wi-Fi to send fast") { pick.launch(arrayOf("*/*")) } },
+            Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp).height(52.dp), enabled = !HighSpeed.busy && to in people) {
+            Icon(Icons.Filled.Bolt, null); Spacer(Modifier.width(8.dp)); Text("Choose files")
         }
     }
 }

@@ -58,5 +58,9 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
+    implementation("com.google.android.gms:play-services-location:21.3.0")      // one-tap "turn on location" dialog
+    // background remover: people model (bundled, fast) and the general u2netp model already in assets
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

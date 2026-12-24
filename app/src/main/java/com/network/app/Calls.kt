@@ -247,7 +247,7 @@ private val Red = Color(0xFFDC2626)
     val v = Net.ver; val cs = MaterialTheme.colorScheme
     val people = Mesh.reachable()
     Column(Modifier.fillMaxSize()) {
-        Header("Calls", "Talk to anyone connected, even through other people", back)
+        Header("Calls", null, back)
         LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
             item {
                 Panel(Modifier.fillMaxWidth()) {
@@ -260,11 +260,11 @@ private val Red = Color(0xFFDC2626)
                         Switch(Mesh.ringIncoming, { Mesh.setRing(it) })
                     }
                 }
-                if (!Mesh.ringIncoming && !PhoneAudio.micAllowed()) Text("Allow the microphone (start any call once) so calls can connect without ringing. Until then they ring.",
+                if (!Mesh.ringIncoming && !PhoneAudio.micAllowed()) Text("Allow the microphone so calls can connect without ringing.",
                     Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall, color = cs.error)
                 Section("Reachable now")
             }
-            if (people.isEmpty()) item { Empty(Icons.Filled.Call, "Nobody reachable", "People appear here when they're connected to you, or to someone you're connected to.") }
+            if (people.isEmpty()) item { Empty(Icons.Filled.Call, "Nobody reachable", "People show up here when they're nearby.") }
             items(people.entries.toList(), key = { it.key }) { (id, p) ->
                 val (name, hops) = p
                 PersonRow(id, name, if (hops <= 1) "Connected directly" else "Through ${hops - 1} other device${if (hops > 2) "s" else ""}", null) { CallButton(id, name) }

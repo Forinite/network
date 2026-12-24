@@ -1,7 +1,7 @@
 name: Build APK
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, redesign]
   workflow_dispatch:
 concurrency:
   group: build-${{ github.ref }}
@@ -20,9 +20,15 @@ jobs:
       - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
-      - run: gradle assembleRelease --no-daemon
+      - run: gradle assembleRelease --no-daemon 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
+        shell: bash
+      # Compile errors as annotations, so they show on the run page
+      - name: Show build errors
+        if: failure()
+        run: grep -E "^e: |What went wrong|error:" -A1 build.log | grep -v "^--$" | head -40 | while IFS= read -r l; do echo "::error::$l"; done
       # Main download: a GitHub Release. Release files don't count against the Actions artifact storage quota.
       - name: Publish APK to the "latest" release
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

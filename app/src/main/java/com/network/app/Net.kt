@@ -86,7 +86,8 @@ object Net : LanHost, MeshHost {
             fun strs(k: String) = o.optJSONArray(k)?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
             autoAccept.addAll(strs("auto")); declined.addAll(strs("declined")); histShared.addAll(strs("hshared"))
             o.optJSONObject("hstate")?.let { hs -> hs.keys().forEach { histState[it] = hs.getString(it) } }
-            Mesh.ringIncoming = o.optBoolean("ring", true); WifiDirect.enabled = o.optBoolean("wfd", true)
+            Mesh.ringIncoming = o.optBoolean("ring", true); WifiDirect.enabled = o.optBoolean("wfd", true); onboarded = o.optBoolean("onb")
+            o.optJSONObject("read")?.let { r -> r.keys().forEach { lastRead[it] = r.getLong(it) } }
         } catch (_: Exception) {}
     }
     // Saving: the JSON is built on the main thread (the data lives there) at most every ~1 s, written on a background thread to a temp file
@@ -111,9 +112,37 @@ object Net : LanHost, MeshHost {
             .put("history", JSONArray(history.values.toList())).put("incoming", JSONArray(incoming))
             .put("received", JSONArray(received)).put("gfiles", JSONArray(gfiles)).put("qr", JSONArray(qrShares.values.toList()))
             .put("auto", JSONArray(autoAccept.toList())).put("declined", JSONArray(declined.toList())).put("hshared", JSONArray(histShared.toList())).put("hstate", JSONObject(histState as Map<*, *>))
-            .put("ring", Mesh.ringIncoming).put("wfd", WifiDirect.enabled)
+            .put("ring", Mesh.ringIncoming).put("wfd", WifiDirect.enabled).put("onb", onboarded).put("read", JSONObject(lastRead as Map<*, *>))
             .put("friends", JSONArray(friends.map { JSONObject().put("id", it.key).put("name", it.value) })).toString()
     private fun touch() { ver++; save(); ShareTargets.refresh() }
+    /** First-run setup (name, then switching things on) has been shown. */
+    var onboarded by mutableStateOf(false)
+    fun finishSetup() { onboarded = true; touch() }
+
+    // ---------- conversations: one list for groups and private chats ----------
+    val lastRead = HashMap<String, Long>()       // "g:<id>" / "u:<id>" -> time read up to
+    class Conv(val key: String, val id: String, val group: Boolean, val audio: Boolean, val name: String, val last: JSONObject?, val t: Long)
+    fun thread(key: String) = if (key.startsWith("g:")) groupThread(key.substring(2)) else dmThread(key.substring(2))
+    fun unread(key: String): Int { val r = lastRead[key] ?: 0L; return thread(key).count { it.getLong("t") > r && it.optString("from") != myId } }
+    fun markRead(key: String) {
+        val t = thread(key).lastOrNull()?.getLong("t") ?: return
+        if ((lastRead[key] ?: 0L) < t) { lastRead[key] = t; touch() }
+    }
+    fun conversations(): List<Conv> {
+        val l = ArrayList<Conv>()
+        joined.mapNotNull { groups[it] }.forEach { g ->
+            val id = g.getString("id"); val th = groupThread(id); val par = groups[g.optString("parent")]
+            val name = (if (par != null) par.getString("name") + " › " else "") + g.getString("name")
+            l.add(Conv("g:$id", id, true, g.optString("type") == "audio", name, th.lastOrNull(), th.lastOrNull()?.getLong("t") ?: g.optLong("since")))
+        }
+        val users = knownUsers()
+        msgs.values.filter { it.optString("g").isEmpty() }.map { if (it.optString("from") == myId) it.optString("to") else it.optString("from") }.toSet().forEach { u ->
+            val th = dmThread(u); if (th.isNotEmpty()) l.add(Conv("u:$u", u, false, false, users[u] ?: th.last().optString("fromName", "Someone"), th.last(), th.last().getLong("t")))
+        }
+        return l.sortedByDescending { it.t }
+    }
+    /** Groups people around us made that we haven't joined. */
+    fun joinable() = groups.values.filter { it.getString("id") !in joined && it.getString("parent").isEmpty() && members(it.getString("id")).keys.any { m -> online(m) } }
     fun setName(n: String) { myName = n; touch() }
     /** Change display name; the unique id stays the same so friends still recognise you. */
     fun rename(n: String) {
@@ -266,7 +295,7 @@ object Net : LanHost, MeshHost {
             }
             else if (p.type == Payload.Type.FILE) {
                 filePay[p.id] = p
-                xfers[p.id] = JSONObject().put("name", pidFid[p.id]?.let { offers[it]?.optString("name") } ?: "file")
+                xfers[p.id] = JSONObject().put("name", pidFid[p.id]?.let { offers[it]?.optString("name") } ?: "file").put("fid", pidFid[p.id] ?: "")
                     .put("out", false).put("total", 0L).put("done", 0L).put("state", "active"); ver++
             }
         }
@@ -274,11 +303,12 @@ object Net : LanHost, MeshHost {
             val x = xfers[u.payloadId]
             if (x != null) {
                 if (x.optString("name") == "file") pidFid[u.payloadId]?.let { f -> offers[f]?.let { x.put("name", it.optString("name")) } }
+                if (x.optString("fid").isEmpty()) pidFid[u.payloadId]?.let { x.put("fid", it) }
                 x.put("done", u.bytesTransferred).put("total", u.totalBytes)
                 val pct = if (u.totalBytes > 0) (u.bytesTransferred * 100 / u.totalBytes).toInt() else 0
                 val failed = u.status == PayloadTransferUpdate.Status.FAILURE || u.status == PayloadTransferUpdate.Status.CANCELED
                 if (failed) x.put("state", "failed")
-                if (u.status == PayloadTransferUpdate.Status.SUCCESS && x.getBoolean("out")) x.put("state", "done")
+                if (u.status == PayloadTransferUpdate.Status.SUCCESS && x.getBoolean("out")) { x.put("state", "done"); markFileDone(x.optString("fid")) }
                 if (pct != x.optInt("pct", -1) || u.status != PayloadTransferUpdate.Status.IN_PROGRESS) { x.put("pct", pct); ver++ }
             }
             if (u.status == PayloadTransferUpdate.Status.SUCCESS) filePay.remove(u.payloadId)?.let { finishFile(it) }
@@ -309,9 +339,11 @@ object Net : LanHost, MeshHost {
             }
             "fo" -> {   // someone offers us a file: accept only what we want, and only once
                 val fid = o.getString("fid"); val g = o.optString("g"); val kind = o.getString("kind")
-                if (kind == "dm") {                                            // a private file: always ask
+                if (kind == "dm") {                                            // a private file: accepted straight away, shown in the chat
                     if (fid !in declined && !haveFid(fid) && !offers.containsKey(fid)) {
-                        pendingOffers[fid] = o.put("from", from); notify("File offered", "${o.optString("byName")} wants to send you \"${o.optString("name")}\""); touch()
+                        offers[fid] = o; send(from, JSONObject().put("k", "fa").put("fid", fid))
+                        val by = o.optString("by")
+                        if (msgs.values.none { it.optString("fid") == fid }) fileMsg(by, false, o.optString("name"), o.optLong("size"), fid, "")
                     }
                     return
                 }
@@ -321,10 +353,10 @@ object Net : LanHost, MeshHost {
                     else -> fid in wanted && !haveFid(fid)
                 }
                 if (ok) {
-                    if (g.isNotEmpty() && kind == "f" && g !in autoAccept && fid !in wanted) {          // ask first
+                    if (g.isNotEmpty() && kind == "f" && g !in autoAccept && fid !in wanted && o.optLong("size") > AUTO_MAX) {   // big file: ask first
                         if (fid !in declined) {
                             val fresh = !pendingOffers.containsKey(fid); pendingOffers[fid] = o.put("from", from)
-                            if (fresh) notify("File offered", "${o.optString("byName")} wants to share \"${o.optString("name")}\" in ${groups[g]?.optString("name")}")
+                            if (fresh) notify(groups[g]?.optString("name") ?: "File", "${o.optString("byName")} shared ${o.optString("name")} (${sizeText(o.optLong("size"))})")
                             touch()
                         }
                     } else { offers[fid] = o; send(from, JSONObject().put("k", "fa").put("fid", fid)) }
@@ -333,7 +365,7 @@ object Net : LanHost, MeshHost {
             "fa" -> sendFileTo(from, o.getString("fid"))
             "fp" -> {
                 val pid = o.getLong("pid"); val fid = o.getString("fid"); pidFid[pid] = fid
-                if (from.startsWith("lan:")) { xfers[pid] = JSONObject().put("name", offers[fid]?.optString("name") ?: "file").put("out", false)
+                if (from.startsWith("lan:")) { xfers[pid] = JSONObject().put("name", offers[fid]?.optString("name") ?: "file").put("fid", fid).put("out", false)
                     .put("total", offers[fid]?.optLong("size") ?: 0L).put("done", 0L).put("state", "active").put("pct", 0).put("ep", from); ver++ }
             }
             "fe" -> finishLan(o.getLong("pid"))
@@ -483,7 +515,7 @@ object Net : LanHost, MeshHost {
         if (ep.startsWith("lan:")) { sendFileLan(ep, fid, f); return }
         val p = try { Payload.fromFile(f) } catch (_: Exception) { return }
         send(ep, JSONObject().put("k", "fp").put("fid", fid).put("pid", p.id))
-        xfers[p.id] = JSONObject().put("name", nameOf(fid)).put("out", true).put("total", f.length()).put("done", 0L).put("state", "active")
+        xfers[p.id] = JSONObject().put("name", nameOf(fid)).put("fid", fid).put("out", true).put("total", f.length()).put("done", 0L).put("state", "active").put("ep", ep)
         cc.sendPayload(ep, p); ver++
     }
 
@@ -495,22 +527,39 @@ object Net : LanHost, MeshHost {
             uris.forEach { u -> val fid = newFid(); try { done.add(fid to copyIn(u, fid)) } catch (_: Exception) {} }
             h.post {
                 val ep = peerEp(to)
-                if (ep == null || done.isEmpty()) { onDone(if (done.isEmpty()) "Couldn't read that file" else "They're not directly connected. Use High speed"); return@post }
+                if (ep == null || done.isEmpty()) { onDone(if (done.isEmpty()) "Couldn't read that file" else "Not connected right now"); return@post }
                 done.forEach { (fid, f) ->
                     val name = f.name.substringAfter('_'); dmOut[fid] = f to to
-                    offer(ep, fid, "dm", "", name, f.length()); addFileNote(to, true, "$name (offered)", f.absolutePath)
+                    offer(ep, fid, "dm", "", name, f.length()); fileMsg(to, true, name, f.length(), fid, f.absolutePath)
                 }
-                onDone("Sent. It transfers when they accept")
+                onDone("")
             }
         }.start()
     }
     /** A line in the private chat for a file. Local only: it is never sent or retried. */
-    fun addFileNote(peer: String, mine: Boolean, name: String, path: String) {
+    fun addFileNote(peer: String, mine: Boolean, name: String, path: String) = fileMsg(peer, mine, name, if (path.isEmpty()) 0L else File(path).length(), "", path, true)
+    /** Files that go to group members automatically; bigger ones wait for a tap (unless the group downloads everything). */
+    const val AUTO_MAX = 25L * 1024 * 1024
+    fun fileMsg(peer: String, mine: Boolean, name: String, size: Long, fid: String, path: String, ok: Boolean = false): JSONObject {
         val m = JSONObject().put("id", UUID.randomUUID().toString()).put("to", if (mine) peer else myId).put("from", if (mine) myId else peer)
             .put("fromName", if (mine) myName else knownUsers()[peer] ?: "Someone").put("text", "📎 $name").put("t", System.currentTimeMillis()).put("sent", true)
+            .put("fname", name).put("size", size)
+        if (fid.isNotEmpty()) m.put("fid", fid)
         if (path.isNotEmpty()) m.put("file", path)
-        msgs[m.getString("id")] = m; touch()
+        if (ok) m.put("ok", true)
+        msgs[m.getString("id")] = m; touch(); return m
     }
+    /** The sender's copy reached the other side. */
+    private fun markFileDone(fid: String) {
+        if (fid.isEmpty()) return
+        msgs.values.filter { it.optString("fid") == fid && it.optString("from") == myId }.forEach { it.put("ok", true) }; touch()
+    }
+    /** Where a file with this id is on this phone ("" if we don't have it). */
+    fun pathOf(fid: String): String = if (fid.isEmpty()) "" else
+        (received.firstOrNull { it.optString("fid") == fid }?.optString("path") ?: gfiles.firstOrNull { it.optString("fid") == fid }?.optString("path")
+            ?: qrShares[fid]?.optString("path") ?: "").takeIf { it.isNotEmpty() && File(it).exists() } ?: ""
+    /** The newest transfer of this file, if any. */
+    fun xferOf(fid: String): Pair<Long, JSONObject>? = if (fid.isEmpty()) null else xfers.entries.lastOrNull { it.value.optString("fid") == fid }?.toPair()
     /** Share to a group: offered now to members in range, and to the rest whenever they connect later. */
     fun shareToGroup(gid: String, uri: Uri, onDone: (String) -> Unit) {
         val fid = newFid()
@@ -519,9 +568,11 @@ object Net : LanHost, MeshHost {
                 val f = copyIn(uri, fid)
                 h.post {
                     val rec = JSONObject().put("fid", fid).put("g", gid).put("name", f.name.substringAfter('_')).put("path", f.absolutePath).put("by", myId).put("byName", myName)
-                    gfiles.add(rec); log("Shared file \"${rec.getString("name")}\" with \"${groups[gid]?.optString("name")}\""); touch()
-                    val n = offerToMembers(rec)
-                    onDone(if (n > 0) "Sending to $n member(s) in range. Others get it when they come in range." else "Saved. No group members in range right now; it will send when they connect.")
+                    gfiles.add(rec); log("Shared file \"${rec.getString("name")}\" with \"${groups[gid]?.optString("name")}\"")
+                    val m = JSONObject().put("id", UUID.randomUUID().toString()).put("g", gid).put("from", myId).put("fromName", myName)
+                        .put("text", "📎 ${rec.getString("name")}").put("t", System.currentTimeMillis()).put("fid", fid).put("fname", rec.getString("name")).put("size", f.length())
+                    msgs[m.getString("id")] = m; bcast(w("m", m)); touch()
+                    offerToMembers(rec); onDone("")
                 }
             } catch (_: Exception) { h.post { onDone("Couldn't read that file") } }
         }.start()
@@ -597,8 +648,11 @@ object Net : LanHost, MeshHost {
                 val rec = JSONObject().put("fid", fid).put("g", g).put("name", name).put("path", dst.absolutePath).put("by", off.optString("by")).put("byName", off.optString("byName"))
                 gfiles.add(rec); offerToMembers(rec)
             }
-            if (off.getString("kind") == "dm") addFileNote(off.optString("by"), false, name, dst.absolutePath)
-            log("Received file \"$name\""); notify("File received", if (pub.isNotEmpty()) "$name · saved in ${pub.substringBeforeLast('/')}" else name)
+            if (off.getString("kind") == "dm") {
+                val m = msgs.values.firstOrNull { it.optString("fid") == fid && it.optString("from") != myId }
+                if (m != null) m.put("file", dst.absolutePath).put("ok", true) else fileMsg(off.optString("by"), false, name, dst.length(), fid, dst.absolutePath, true)
+            }
+            log("Received file \"$name\""); notify(off.optString("byName").ifEmpty { "File received" }, "📎 $name")
         }
         xfers[pid]?.put("state", "done"); touch()
     }
@@ -1114,7 +1168,7 @@ object Net : LanHost, MeshHost {
     private fun sendFileLan(ep: String, fid: String, f: File) {
         val pid = Math.abs(UUID.randomUUID().mostSignificantBits)
         send(ep, JSONObject().put("k", "fp").put("fid", fid).put("pid", pid))
-        val x = JSONObject().put("name", nameOf(fid)).put("out", true).put("total", f.length()).put("done", 0L).put("state", "active").put("pct", 0).put("ep", ep)
+        val x = JSONObject().put("name", nameOf(fid)).put("fid", fid).put("out", true).put("total", f.length()).put("done", 0L).put("state", "active").put("pct", 0).put("ep", ep)
         xfers[pid] = x; ver++
         Thread {
             var ok = true
@@ -1131,7 +1185,7 @@ object Net : LanHost, MeshHost {
                 }
             } catch (_: Exception) { ok = false }
             if (ok) Lan.sendJson(ep, JSONObject().put("k", "fe").put("pid", pid))
-            h.post { x.put("state", if (ok) "done" else "failed"); ver++ }
+            h.post { x.put("state", if (ok) "done" else "failed"); if (ok) markFileDone(fid); ver++ }
         }.start()
     }
     private fun finishLan(pid: Long) {

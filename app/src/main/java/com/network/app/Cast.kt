@@ -316,12 +316,12 @@ class CastService : Service() {
                     Column(Modifier.padding(20.dp)) {
                         Text(if (Cast.state == "live") "Showing on ${Cast.who}" else Cast.who, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         if (Cast.state == "live") {
-                            Text("Open any app and play something. It appears on the computer straight away.", Modifier.padding(top = 4.dp), color = cs.onSurfaceVariant)
+                            Text("Anything you open now shows on the computer.", Modifier.padding(top = 4.dp), color = cs.onSurfaceVariant)
                             if (Cast.noSound) Text(if (Build.VERSION.SDK_INT < 29) "Sound needs Android 10 or newer. The picture works." else "No sound: Network needs the microphone permission to pass on what apps play.", Modifier.padding(top = 8.dp), color = cs.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                             Button({ pick.launch(arrayOf("video/*")) }, Modifier.fillMaxWidth().padding(top = 16.dp)) { Icon(Icons.Filled.PlayArrow, null); Spacer(Modifier.width(8.dp)); Text("Play a video from this phone") }
                         } else {
                             Text(Cast.status, Modifier.padding(top = 4.dp), color = cs.onSurfaceVariant); LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 14.dp))
-                            if (Cast.ssid.isNotEmpty()) Text("If the PC doesn't join by itself, connect it to this Wi-Fi:\n${Cast.ssid}\nPassword: ${Cast.pass}", Modifier.padding(top = 14.dp), style = MaterialTheme.typography.bodyMedium)
+                            if (Cast.ssid.isNotEmpty()) Text("PC not joining? Connect it to:\n${Cast.ssid}\nPassword: ${Cast.pass}", Modifier.padding(top = 14.dp), style = MaterialTheme.typography.bodyMedium)
                         }
                         OutlinedButton({ Cast.end("Stopped") }, Modifier.fillMaxWidth().padding(top = 8.dp)) { Text(if (Cast.state == "live") "Stop" else "Cancel") }
                     }
@@ -335,8 +335,8 @@ class CastService : Service() {
                         }
                     }
                 }
-                if (Cast.pcs.isEmpty()) item { Empty(Icons.Filled.Computer, "Looking for your computer", "Open Network on the PC. It is found over the same Wi-Fi, this phone's hotspot, or Bluetooth if the two are paired.") }
-                item { Text("Everything on this phone's screen is shown, including notifications. Some apps, such as Netflix, don't allow their picture or sound to be shared.", Modifier.padding(horizontal = 4.dp, vertical = 14.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant) }
+                if (Cast.pcs.isEmpty()) item { Empty(Icons.Filled.Computer, "Looking for your computer", "Open Network on the PC and keep it on the same Wi-Fi.") }
+                item { Text("Notifications show too. Some apps, like Netflix, block sharing.", Modifier.padding(horizontal = 4.dp, vertical = 14.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant) }
             }
         }
     }

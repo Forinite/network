@@ -118,7 +118,7 @@ object StatusSaver {
     val shown = items.filter { kind == 0 || (kind == 1 && !it.video) || (kind == 2 && it.video) }
 
     Column(Modifier.fillMaxSize()) {
-        Header("Status saver", "Keep WhatsApp statuses before they disappear", back) {
+        Header("Status saver", null, back) {
             IconButton({ tick++ }) { Icon(Icons.Filled.Refresh, "Refresh") }
         }
         Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -136,9 +136,7 @@ object StatusSaver {
             }) { Text("Save all") }
         }
         when {
-            !allowed -> Column(Modifier.padding(24.dp)) {
-                Text("Network needs permission to read the files on this phone to find statuses.")
-                Spacer(Modifier.height(12.dp))
+            !allowed -> Empty(Icons.Filled.FolderOpen, "Allow access to files", "Statuses are stored as files on this phone.") {
                 Button({
                     if (Build.VERSION.SDK_INT >= 30) try { ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + ctx.packageName))) } catch (_: Exception) {}
                     else askRead.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
@@ -146,7 +144,7 @@ object StatusSaver {
             }
             !loaded -> Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             shown.isEmpty() -> Empty(Icons.Filled.PhotoLibrary, "No statuses found",
-                "Open $app and view some statuses first (they must be viewed there before they show up here), then tap refresh.")
+                "View statuses in $app first, then come back.")
             else -> LazyVerticalGrid(GridCells.Fixed(3), contentPadding = PaddingValues(12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(shown, key = { it.file.absolutePath }) { StatusTile(it) }
             }

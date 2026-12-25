@@ -62,7 +62,8 @@ object Ble {
     private fun adapter(): BluetoothAdapter? = try { app.getSystemService(BluetoothManager::class.java)?.adapter } catch (_: Exception) { null }
     private fun on() = try { adapter()?.isEnabled == true } catch (_: SecurityException) { false }
     /** Android lets apps scan for Bluetooth LE with the Bluetooth toggle off ("Bluetooth scanning" in Location settings). */
-    fun scanAlways() = try { adapter()?.isBleScanAlwaysAvailable == true } catch (_: Exception) { false }
+    // BluetoothAdapter.isBleScanAlwaysAvailable() is hidden from apps; the switch itself is a global setting any app may read
+    fun scanAlways() = try { android.provider.Settings.Global.getInt(app.contentResolver, "ble_scan_always_enabled", 0) == 1 } catch (_: Exception) { false }
     private fun allowed(): Boolean {
         if (Build.VERSION.SDK_INT < 31) return true
         return listOf(android.Manifest.permission.BLUETOOTH_SCAN, android.Manifest.permission.BLUETOOTH_CONNECT, android.Manifest.permission.BLUETOOTH_ADVERTISE)

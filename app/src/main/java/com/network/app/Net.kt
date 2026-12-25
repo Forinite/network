@@ -345,6 +345,7 @@ object Net : LanHost, MeshHost {
 
     private fun handle(from: String, o: JSONObject) {
         if (o.optString("k").startsWith("ns")) { Tether.handle(from, o); return }      // internet sharing
+        if (o.optString("k") == "bta") { Bt.remember(o.optString("bt")); return }      // a PC's Bluetooth address: dial it directly when Wi-Fi isn't shared
         when (o.getString("k")) {
             "g" -> if (mergeGroup(o.getJSONObject("d"))) bcast(o, from)
             "p" -> if (mergePost(o.getJSONObject("d"))) bcast(o, from)
@@ -651,6 +652,7 @@ object Net : LanHost, MeshHost {
         all.forEach { f -> qrShares.remove(f)?.let { File(it.getString("path")).delete() } }; touch()
     }
     fun collect(qr: String): String {
+        if (qr.trim().startsWith("network://link?")) return link(qr.trim())
         val m = Regex("network://([^/\\s]+)/(\\S+)").find(qr.trim()) ?: return "Not a Network QR code"
         val (owner, list) = m.destructured
         val fids = list.split(',').map { it.trim() }.filter { it.isNotEmpty() }
@@ -663,6 +665,21 @@ object Net : LanHost, MeshHost {
         }
         val what = if (need.size == 1) "the file" else "${need.size} files"
         return if (ep != null) "Requested $what. Keep both devices close until it finishes" else "Owner not connected yet. Stay close: ${if (need.size == 1) "it" else "they"} will start automatically"
+    }
+
+    /**
+     * A PC's "Pair with a phone" code: network://link?id=…&name=…&bt=AA:BB:…&ip=a,b. Its Bluetooth address is kept, so this phone
+     * dials it directly from now on (no pairing, no scan), and its network addresses are tried right away in case Wi-Fi is shared.
+     */
+    private fun link(qr: String): String {
+        val q = qr.substringAfter('?').split('&').mapNotNull { p -> p.split('=', limit = 2).takeIf { it.size == 2 }?.let { it[0] to java.net.URLDecoder.decode(it[1], "UTF-8") } }.toMap()
+        val name = q["name"].orEmpty().ifEmpty { "the PC" }
+        val bt = q["bt"].orEmpty()
+        if (q["id"].isNullOrEmpty() && bt.isEmpty()) return "Not a Network QR code"
+        if (q["id"]?.let { near(it) } == true) return "Already connected to $name"
+        if (bt.isNotEmpty()) Bt.remember(bt)
+        q["ip"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { Lan.connectTo(it) }
+        return if (bt.isNotEmpty()) "Connecting to $name. Keep Bluetooth on" else "Connecting to $name"
     }
 
     private fun finishFile(p: Payload, tries: Int = 0) {

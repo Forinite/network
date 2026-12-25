@@ -86,6 +86,17 @@ object Bt {
 
     @Volatile var paired = 0
     @Volatile var lastDial = ""
+
+    // ---- devices known to run Network (a PC that told us its address, a QR code, an earlier link): dialled first, no pairing needed ----
+    private val known: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private fun prefs() = app.getSharedPreferences("bt", 0)
+    /** Remember a Bluetooth address ("5C:5F:67:A5:8E:5C") that runs Network, and look for it soon. */
+    fun remember(addr: String) {
+        val a = addr.trim().uppercase()
+        if (!started || !BluetoothAdapter.checkBluetoothAddress(a)) return
+        if (known.add(a)) prefs().edit().putStringSet("known", HashSet(known)).apply()
+        nextTry.remove(a); fails.remove(a); synchronized(wake) { wake.notifyAll() }
+    }
     fun diag() = "Bluetooth link ${if (listening) "ready" else "NOT listening"} · paired: $paired · scans found: $found · tries: $tries" +
         (if (lastError.isNotEmpty()) " · $lastError" else "") + (if (lastDial.isNotEmpty()) "\nLast try: $lastDial" else "") +
         (if (paired == 0 && found == 0) "\nTip: pair this phone with the other device once in the system Bluetooth settings. Paired devices are tried first and need no scan." else "")
@@ -107,6 +118,7 @@ object Bt {
     /** Call after Lan.start(). Safe to call more than once. */
     fun start(c: Context) {
         if (started) return; started = true; app = c.applicationContext
+        try { prefs().getStringSet("known", null)?.let { known.addAll(it) } } catch (_: Exception) {}
         val rx = object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
                 if (i.action == BluetoothDevice.ACTION_FOUND) {
@@ -157,7 +169,7 @@ object Bt {
         val addr = try { s.remoteDevice.address } catch (_: Exception) { "?" }
         if (!active.add(addr)) { try { s.close() } catch (_: Exception) {}; return }
         try {
-            fails.remove(addr)
+            fails.remove(addr); if (addr != "?") remember(addr)
             Lan.attach(s.inputStream, s.outputStream, addr, "Bluetooth", close = { try { s.close() } catch (_: Exception) {} }, outgoing = !incoming)
         } finally { active.remove(addr); nextTry[addr] = System.currentTimeMillis() + 20_000; try { s.close() } catch (_: Exception) {} }
     }
@@ -173,6 +185,7 @@ object Bt {
                     if (!Net.connecting()) scan(if (connected == 0) 10_000L else 6_000L)
                     val ad = adapter()!!
                     val cands = LinkedHashMap<String, BluetoothDevice>()
+                    known.forEach { a -> try { cands[a] = ad.getRemoteDevice(a) } catch (_: Exception) {} }      // first: no scan or pairing needed
                     val bonded = ad.bondedDevices ?: emptySet()
                     paired = bonded.size
                     bonded.filter { useful(it) }.forEach { cands[it.address] = it }

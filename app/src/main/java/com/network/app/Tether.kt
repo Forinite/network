@@ -158,9 +158,10 @@ object Tether {
         !link.startsWith("lan:") -> "Nearby"
         Lan.via(link) == "Bluetooth" -> "Bluetooth"
         Lan.ip(link).startsWith("192.168.49.") -> "Wi-Fi Direct"
+        Lan.ip(link).contains("aware") -> "Wi-Fi Aware"           // fe80::…%aware_data0
         else -> "Wi-Fi"
     }
-    private fun score(link: String) = when (via(link)) { "Wi-Fi", "Wi-Fi Direct" -> 3; "Nearby" -> 2; else -> 1 }
+    private fun score(link: String) = when (via(link)) { "Wi-Fi", "Wi-Fi Direct", "Wi-Fi Aware" -> 3; "Nearby" -> 2; else -> 1 }
     /** The fastest direct link to a device, or null if there is none right now. */
     fun bestLink(id: String): String? = peersSnapshot().entries.filter { it.value.startsWith("$id|") }.maxByOrNull { score(it.key) }?.key
     private fun chunk(link: String) = if (link.startsWith("lan:")) 60_000 else 30_000      // Nearby takes at most 32 KB per message

@@ -186,8 +186,10 @@ object Net : LanHost, MeshHost {
     private fun radiosAllowed() = missing(app).none { it != Manifest.permission.POST_NOTIFICATIONS && it != Manifest.permission.WRITE_EXTERNAL_STORAGE }
     private fun startRadios() {
         WifiDirect.start(app)                 // only needs the nearby-devices permission; safe to call again
+        Aware.start(app)                      // Wi-Fi Aware: same permission; does nothing on phones without it
         if (radios || !radiosAllowed()) return; radios = true
         Bt.start(app)     // Bluetooth link: reaches phones and PCs that are not on the same Wi-Fi
+        Ble.start(app)    // Bluetooth LE beacon + background search (keeps listening with the Bluetooth toggle off where Android allows)
         startAdv(); startDisc()
     }
     fun restart() {
@@ -198,7 +200,13 @@ object Net : LanHost, MeshHost {
     /** Network came on screen: retry a search that Android blocked while it was in the background. */
     // No "is Bluetooth on" checks here on purpose: Google's Nearby service can switch the radios on by itself when it is asked to search,
     // so it keeps being asked even while the Bluetooth and Wi-Fi toggles are off.
-    fun kick() { Bt.kick(); if (radios && (!discOk || !advOk)) restart() }
+    fun kick() { Bt.kick(); if (radios) Ble.keep(); if (radios && (!discOk || !advOk)) restart() }
+    /** A Network beacon was heard but there is no link: refresh Nearby's search (it can turn Bluetooth / Wi-Fi on by itself). */
+    fun searchAgain() {
+        if (!radios || Lan.quiet || connecting()) return
+        try { cc.stopDiscovery() } catch (_: Exception) {}
+        discOk = false; startDisc(); Bt.kick()
+    }
     // Watchdog: retries advertising / searching only if they failed, and refreshes the search every 2 minutes so people are re-found.
     // (It used to stop and restart the search every 30 s, which cut off searches that were working.)
     private val tick = object : Runnable { override fun run() {
@@ -206,6 +214,7 @@ object Net : LanHost, MeshHost {
             if (!advOk) startAdv()
             if (!discOk || ++ticks % 4 == 0) { try { cc.stopDiscovery() } catch (_: Exception) {}; startDisc() }
         }
+        if (radios) Ble.keep()
         h.postDelayed(this, 30000)
     } }
     private fun startAdv() {

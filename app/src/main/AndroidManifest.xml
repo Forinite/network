@@ -33,9 +33,13 @@
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <!-- optional radios: the app still installs on phones without them -->
+    <uses-feature android:name="android.hardware.wifi.aware" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <application android:label="Network" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.Material.Light.NoActionBar" android:networkSecurityConfig="@xml/network_security" android:largeHeap="true">
-        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+        <!-- adjustResize: the keyboard is handled by imePadding() in Compose; without this Android also pans the window, lifting the input bar twice -->
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop" android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -74,6 +78,8 @@
         <service android:name=".NetVpn" android:exported="false" android:permission="android.permission.BIND_VPN_SERVICE">
             <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
         </service>
+        <!-- background Bluetooth LE search results: Android wakes Network through this, even when it isn't running -->
+        <receiver android:name=".BleSeen" android:exported="false" />
         <service android:name=".CastService" android:exported="false" android:foregroundServiceType="mediaProjection" />
     </application>
 </manifest>

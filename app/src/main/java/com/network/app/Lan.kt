@@ -94,6 +94,16 @@ object Lan {
         bg { val s = Socket(); s.connect(InetSocketAddress(ip, port), 4000); session(s, true) }
     }
 
+    /** Dials over a specific network (a Wi-Fi Aware data path): [bind] ties the socket to it before connecting. */
+    fun connectOn(bind: (Socket) -> Unit, addr: InetSocketAddress) {
+        if (!started) return
+        bg {
+            val s = Socket()
+            try { bind(s); s.connect(addr, 6000) } catch (e: Exception) { NLog.add("link to ${addr.address?.hostAddress} failed: ${e.message}"); try { s.close() } catch (_: Exception) {}; return@bg }
+            session(s, true)
+        }
+    }
+
     fun sendJson(link: String, o: JSONObject) {
         val d = links[link] ?: return
         pool(link).execute {

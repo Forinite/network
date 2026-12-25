@@ -875,6 +875,22 @@ private val extraApps = listOf(
                     })
                 }
                 RowDivider()
+                // Bluetooth LE beacon + Wi-Fi Aware: what keeps finding people while Network is closed or the toggles are off
+                val awareOn = Aware.state == "ready" || Aware.state == "linked"
+                val found = listOfNotNull(if (Ble.scanning) "Bluetooth LE" else null, if (awareOn) "Wi-Fi Aware" else null)
+                val near = Ble.nearCount()
+                val what = found.joinToString(" + ")
+                SettingRow(Icons.Filled.Radar, "Background search", when {
+                    found.isEmpty() && !bt && !Ble.scanAlways() -> "Off while Bluetooth is off · turn on Bluetooth scanning in Location settings"
+                    found.isEmpty() -> "Off"
+                    near > 0 -> "$what · $near ${if (near == 1) "person" else "people"} running Network nearby"
+                    Ble.scanAlways() -> "$what · keeps listening with Bluetooth off"
+                    else -> "$what · stops when Bluetooth is off unless Bluetooth scanning is on in Location settings"
+                }, iconTint = cs.secondary) {
+                    if (!Ble.scanAlways())
+                        TextButton({ try { ctx.startActivity(Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)) } catch (_: Exception) {} }) { Text("Settings") }
+                }
+                RowDivider()
                 SettingRow(Icons.Filled.Visibility, "Let nearby phones find me", "Visible over Bluetooth for 5 minutes",
                     { gate.ask(listOf(Need.NEARBY, Need.BLUETOOTH), "Turn on Bluetooth to be found") { vis.launch(Bt.discoverableIntent()) } })
                 RowDivider()

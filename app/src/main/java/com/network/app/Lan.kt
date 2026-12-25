@@ -59,7 +59,11 @@ object Lan {
     fun via(link: String): String = linkVia[link] ?: ""
     fun linkCount() = links.size
     fun ip(link: String): String = linkIp[link] ?: ""
+    /** Bluetooth address -> device id, learned when a Bluetooth link says hello (so the dialer can skip devices already linked). */
+    val btDevice = ConcurrentHashMap<String, String>()
+    fun linked(deviceId: String) = links.containsKey("lan:$deviceId")
     private val heard = ConcurrentHashMap.newKeySet<String>()
+    private val upgradeTry = ConcurrentHashMap<String, Long>()
     fun diag() = "TCP ${if (listening) "ready" else "NOT listening"} · UDP ${if (udpOk) "ready" else "NOT listening"} · " +
         "beacons heard: $beacons${if (lastBeacon.isNotEmpty()) " (last from $lastBeacon)" else ""} · scans: $scans · links: ${links.size}" +
         if (lastError.isNotEmpty()) " · $lastError" else ""
@@ -127,6 +131,7 @@ object Lan {
 
     private fun beacon() {
         val sock = DatagramSocket().apply { broadcast = true }
+        var sent = 0
         while (true) {
             val b = JSONObject().put("app", "networkapp").put("id", host.myId).put("name", host.myName).put("port", TCP).toString().toByteArray()
             val targets = mutableSetOf<InetAddress>()
@@ -137,7 +142,8 @@ object Lan {
             } catch (_: Exception) {}
             try { targets.add(InetAddress.getByName("255.255.255.255")) } catch (_: Exception) {}
             targets.forEach { try { sock.send(DatagramPacket(b, b.size, it, UDP)) } catch (_: Exception) {} }
-            Thread.sleep(3000)
+            sent++
+            Thread.sleep(if (sent < 15) 1000L else if (links.isEmpty()) 2000L else 3000L)
         }
     }
 
@@ -163,12 +169,17 @@ object Lan {
         val rid = o.getString("id"); if (rid == host.myId) return
         val ip = p.address.hostAddress ?: return
         beacons++; lastBeacon = ip; if (heard.add(rid)) NLog.add("Wi-Fi: heard ${o.optString("name")} at $ip")
-        if (links.containsKey("lan:$rid") || !dialing.add(rid)) return
+        if (links.containsKey("lan:$rid")) {      // a Bluetooth-only link still gets Wi-Fi added, but not more than every 20 s
+            if (linkVia["lan:$rid"] == "Wi-Fi" || host.myId > rid || System.currentTimeMillis() - (upgradeTry[rid] ?: 0L) < 20_000) return
+            upgradeTry[rid] = System.currentTimeMillis()
+        }
+        if (!dialing.add(rid)) return
         val port = o.optInt("port", TCP)
         bg {
             try {
-                if (host.myId > rid) Thread.sleep(5000)      // lower id dials first; the other only if that did not happen
-                if (!links.containsKey("lan:$rid")) { val s = Socket(); s.connect(InetSocketAddress(ip, port), 3000); session(s, true) }
+                if (host.myId > rid) Thread.sleep(1500)      // lower id dials first; the other only if that did not happen
+                // over a Bluetooth-only link, only the lower id adds Wi-Fi: older versions rank links differently, and this way both ends agree
+                if (!links.containsKey("lan:$rid") || (host.myId < rid && linkVia["lan:$rid"] != "Wi-Fi")) { val s = Socket(); s.tcpNoDelay = true; s.connect(InetSocketAddress(ip, port), 3000); session(s, true) }
             } finally { dialing.remove(rid) }
         }
     }
@@ -241,7 +252,8 @@ object Lan {
                         if (id == host.myId) break
                         // Two devices can dial each other at the same moment. Both must keep the SAME connection or the link dies on both sides:
                         // prefer the one started by the device with the lower id, then Wi-Fi over Bluetooth.
-                        val rank = (if (outgoing == (host.myId < id)) 2 else 0) + (if (via == "Wi-Fi") 1 else 0)
+                        // Wi-Fi always wins over Bluetooth (much faster); between two of the same kind, the lower id's connection wins.
+                        val rank = (if (via == "Wi-Fi") 2 else 0) + (if (outgoing == (host.myId < id)) 1 else 0)
                         var isNew = true
                         synchronized(links) {
                             val old = links[l]
@@ -254,6 +266,7 @@ object Lan {
                         if (link == null) break
                         linkRank[l] = rank; linkClose[l] = close; linkRx[l] = System.currentTimeMillis()
                         NLog.add("$via: linked with $nm ($id)"); onHello(); linkIp[l] = ip; linkVia[l] = via
+                        if (via == "Bluetooth") btDevice[ip] = id
                         if (isNew) host.runMain { host.lanUp(l, "$id|$nm") }
                     } else {
                         if (o.optString("k") == "fe") closeRx(o.getLong("pid"))

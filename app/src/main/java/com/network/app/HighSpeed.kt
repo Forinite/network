@@ -224,8 +224,15 @@ object HighSpeed {
                 mgr!!.connect(ch!!, cfg, action({ inOurGroup = true }, {}))
             }
         }
-        if (ssid.isNotEmpty()) { var i = 0; while (c == null && i++ < 20 && busy && sid == s) { Thread.sleep(800); c = dial("192.168.49.1", port) } }
         val ips = o.optJSONArray("ips")
+        // the private Wi-Fi Direct group is fastest; after ~3 s the shared network is tried as well, and whichever answers first is used
+        if (ssid.isNotEmpty()) {
+            var i = 0
+            while (c == null && i++ < 25 && busy && sid == s) {
+                Thread.sleep(700); c = dial("192.168.49.1", port)
+                if (c == null && i >= 4 && i % 2 == 0 && ips != null) for (k in 0 until ips.length()) { val ip = ips.getString(k); if (ip.startsWith("192.168.49.")) continue; c = dial(ip, port); if (c != null) break }
+            }
+        }
         if (c == null && ips != null) for (i in 0 until ips.length()) { c = dial(ips.getString(i), port); if (c != null) break }
         var part: File? = null
         try {

@@ -233,30 +233,40 @@ object Net : LanHost, MeshHost {
             NLog.add("Bluetooth: found ${i.endpointName}")
             if (rid == myId) return
             // lower id connects at once; the other side waits and only connects if that did not happen
-            h.postDelayed({ if (seen.containsKey(id) && peerEp(rid) == null && !pendingConn.containsKey(id)) request(id) }, if (myId < rid) 0L else 8000L)
+            h.postDelayed({ if (seen.containsKey(id) && peerEp(rid) == null && !pendingConn.containsKey(id)) request(id) }, if (myId < rid) 0L else 2500L)
         }
         override fun onEndpointLost(id: String) { seen.remove(id); ver++ }
     }
     private fun request(id: String) {
-        NLog.add("Bluetooth: connecting to ${seen[id]}")
+        NLog.add("Bluetooth: connecting to ${seen[id]}"); lastRequest = System.currentTimeMillis()
         cc.requestConnection("$myId|$myName", id, connLife).addOnFailureListener { status = "Connect failed: ${it.message}"; NLog.add("Bluetooth: connect request FAILED: ${it.message}"); ver++; retry(id) }
     }
-    private fun retry(id: String) {      // try again a bit later while the device is still around
+    private fun retry(id: String) {      // try again soon while the device is still around: 2 s, 4 s, 8 s ... at most 30 s
+        val n0 = (retries[id] ?: 0) + 1; retries[id] = n0
         h.postDelayed({
             val n = seen[id] ?: return@postDelayed
             if (peerEp(n.substringBefore('|')) == null && !pendingConn.containsKey(id)) request(id)
-        }, 6000)
+        }, minOf(30_000L, 1000L shl minOf(n0, 5)))
     }
     private val connLife = object : ConnectionLifecycleCallback() {
-        override fun onConnectionInitiated(id: String, i: ConnectionInfo) { pendingConn[id] = i.endpointName; NLog.add("Bluetooth: connection started with ${i.endpointName}"); cc.acceptConnection(id, payCb) }
+        override fun onConnectionInitiated(id: String, i: ConnectionInfo) { pendingConn[id] = i.endpointName; lastInit = System.currentTimeMillis(); NLog.add("Bluetooth: connection started with ${i.endpointName}"); cc.acceptConnection(id, payCb) }
         override fun onConnectionResult(id: String, r: ConnectionResolution) {
             val nm = pendingConn.remove(id)
-            if (r.status.isSuccess) { NLog.add("Bluetooth: connected to $nm"); peers[id] = nm ?: "?|?"; status = "Connected to ${peers.size} device(s)"; Mesh.linksChanged(); onConnected(id); touch() }
+            if (r.status.isSuccess) { retries.remove(id); NLog.add("Bluetooth: connected to $nm"); peers[id] = nm ?: "?|?"; status = "Connected to ${peers.size} device(s)"; Mesh.linksChanged(); onConnected(id); touch() }
             else { status = "Connection failed (${r.status.statusCode})"; NLog.add("Bluetooth: connection failed, code ${r.status.statusCode}"); ver++; retry(id) }
         }
         override fun onDisconnected(id: String) { NLog.add("Bluetooth: disconnected ${peers[id]}"); Tether.linkDown(id); peers.remove(id); pendingConn.remove(id); Mesh.linksChanged(); touch() }
     }
-    fun peerEp(deviceId: String) = peers.entries.firstOrNull { it.value.startsWith("$deviceId|") }?.key
+    /** Nearby is in the middle of connecting to someone. */
+    fun connecting(): Boolean {
+        val now = System.currentTimeMillis()
+        return now - lastRequest < 8000 || (pendingConn.isNotEmpty() && now - lastInit < 30_000)
+    }
+    @Volatile private var lastRequest = 0L
+    @Volatile private var lastInit = 0L
+    private val retries = HashMap<String, Int>()
+    /** The fastest direct link to that device (Wi-Fi / Wi-Fi Direct, then Nearby, then Bluetooth). */
+    fun peerEp(deviceId: String) = peers.entries.filter { it.value.startsWith("$deviceId|") }.maxByOrNull { linkScore(it.key) }?.key
     fun near(deviceId: String) = deviceId == myId || peerEp(deviceId) != null
     /** Connected in any way, directly or through other devices. */
     fun online(deviceId: String) = near(deviceId) || Mesh.reachable().containsKey(deviceId)

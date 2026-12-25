@@ -164,12 +164,13 @@ object Bt {
 
     // ---- outgoing ----
     private fun dialLoop() {
-        Thread.sleep(6000)
+        Thread.sleep(4000)
         while (true) {
             try {
                 if (on() && allowed() && !Lan.quiet) {
                     val connected = Lan.linkCount()
-                    scan(if (connected == 0) 12_000L else 8_000L)
+                    // A Bluetooth scan ties up the radio and makes Nearby's own connections slow or fail, so skip it while Nearby is busy connecting
+                    if (!Net.connecting()) scan(if (connected == 0) 10_000L else 6_000L)
                     val ad = adapter()!!
                     val cands = LinkedHashMap<String, BluetoothDevice>()
                     val bonded = ad.bondedDevices ?: emptySet()
@@ -181,6 +182,9 @@ object Bt {
                     for (d in cands.values) {
                         val a = d.address
                         if (a in active || now < (nextTry[a] ?: 0L)) continue
+                        val known = Lan.btDevice[a]
+                        if (known != null && Net.near(known)) continue      // already linked some other way (Wi-Fi, Nearby)
+                        if (Net.connecting()) break                          // let Nearby finish first
                         dial(d)
                     }
                 }

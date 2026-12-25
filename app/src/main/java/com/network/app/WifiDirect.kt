@@ -139,7 +139,7 @@ object WifiDirect {
 
     private val loop = object : Runnable { override fun run() {
         safeTick()
-        h.postDelayed(this, if (Net.peers.isEmpty() && !inGroup) 25_000 else 90_000)
+        h.postDelayed(this, if (Net.peers.isEmpty() && !inGroup) 15_000 else 90_000)
     } }
     private fun safeTick() { try { tick() } catch (e: Exception) { NLog.add("Wi-Fi Direct: ${e.message}") } }
 

@@ -118,6 +118,7 @@ private val tabs = listOf(NavTab("Chats", Icons.AutoMirrored.Filled.Chat), NavTa
     Incoming.open?.let { op -> OpenAudioScreen(op, { chat = "g:$it"; Incoming.open = null }) { Incoming.open = null }; return }
     rv()
     HighSpeedPrompt()
+    InternetSharePrompt()
     if (Mesh.call == null) UpdatePrompt()
     Mesh.call?.let { CallOverlay(it); return }          // a call takes the whole screen while it rings / runs
 
@@ -211,8 +212,10 @@ private val tabs = listOf(NavTab("Chats", Icons.AutoMirrored.Filled.Chat), NavTa
     val ctx = LocalContext.current; val gate = LocalNeeds.current; Needs.tick; rv()
     val issue: Triple<ImageVector, String, Need>? = when {
         !Needs.radioPerms(ctx) -> Triple(Icons.Filled.NearMe, "Allow Network to find people", Need.NEARBY)
-        !Net.btOn() && !wifiOn(ctx) -> Triple(Icons.Filled.BluetoothDisabled, "Bluetooth and Wi-Fi are off", Need.BLUETOOTH)
         !locOn(ctx) -> Triple(Icons.Filled.LocationOff, "Location is off", Need.LOCATION)
+        // Nearby can often switch the radios on by itself, so these only show when nobody is reachable
+        Mesh.reachable().isNotEmpty() -> null
+        !Net.btOn() && !wifiOn(ctx) -> Triple(Icons.Filled.BluetoothDisabled, "Bluetooth and Wi-Fi are off", Need.BLUETOOTH)
         !Net.btOn() -> Triple(Icons.Filled.BluetoothDisabled, "Bluetooth is off", Need.BLUETOOTH)
         else -> null
     }
@@ -761,7 +764,8 @@ private val extraApps = listOf(
     ExtraApp("audio", "Audio editor", "Turn a video into an audio file", R.drawable.ic_app_audio),
     ExtraApp("social", "Video downloader", "Save videos from YouTube, TikTok, Instagram, X, Facebook and more", R.drawable.ic_app_download),
     ExtraApp("status", "Status saver", "Save WhatsApp and WhatsApp Business statuses", R.drawable.ic_app_status),
-    ExtraApp("cast", "Show on a PC", "Play something here and watch it on your computer", R.drawable.ic_app_cast))
+    ExtraApp("cast", "Show on a PC", "Play something here and watch it on your computer", R.drawable.ic_app_cast),
+    ExtraApp("net", "Internet sharing", "Browse with a nearby device's internet, or share yours", R.drawable.ic_app_internet))
 
 @Composable fun ExtrasTab(open: (String) -> Unit) {
     rv(); val cs = MaterialTheme.colorScheme
@@ -820,6 +824,7 @@ private val extraApps = listOf(
         "status" -> StatusSaverScreen(back)
         "social" -> SocialDownloaderScreen(back)
         "bg" -> BgRemoverScreen(back)
+        "net" -> InternetSharingScreen(back)
         else -> back()
     }
 }

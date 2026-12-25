@@ -27,7 +27,8 @@ interface LanHost {
 /**
  * Local-network transport shared by the phone and PC apps.
  * Discovery: a UDP broadcast beacon every 3 s. Link: one TCP connection per pair of devices.
- * Frames: [type:1][length:4][payload]. type 0 = JSON message, type 1 = file chunk ([transfer id:8][bytes]), type 2 = binary audio packet.
+ * Frames: [type:1][length:4][payload]. type 0 = JSON message, type 1 = file chunk ([transfer id:8][bytes]), type 2 = binary packet
+ * (audio; call voice 0x56 and internet sharing 0x54 skip the main thread).
  */
 object Lan {
     const val TCP = 47631
@@ -57,6 +58,7 @@ object Lan {
     private val linkVia = ConcurrentHashMap<String, String>()   // link -> "Wi-Fi" | "Bluetooth"
     fun via(link: String): String = linkVia[link] ?: ""
     fun linkCount() = links.size
+    fun ip(link: String): String = linkIp[link] ?: ""
     private val heard = ConcurrentHashMap.newKeySet<String>()
     fun diag() = "TCP ${if (listening) "ready" else "NOT listening"} · UDP ${if (udpOk) "ready" else "NOT listening"} · " +
         "beacons heard: $beacons${if (lastBeacon.isNotEmpty()) " (last from $lastBeacon)" else ""} · scans: $scans · links: ${links.size}" +
@@ -258,7 +260,7 @@ object Lan {
                         host.runMain { host.lanJson(cur, o) }
                     }
                 } else if (type == 1 && link != null && len > 8) chunk(buf)
-                else if (type == 2 && link != null) { val l2 = link; if (buf.isNotEmpty() && buf[0] == 0x56.toByte()) host.lanVoice(l2, buf) else host.runMain { host.lanBin(l2, buf) } }
+                else if (type == 2 && link != null) { val l2 = link; if (buf.isNotEmpty() && (buf[0] == 0x56.toByte() || buf[0] == 0x54.toByte())) host.lanVoice(l2, buf) else host.runMain { host.lanBin(l2, buf) } }
             }
         } catch (_: Exception) {
         } finally {

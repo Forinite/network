@@ -68,7 +68,7 @@ object Net : LanHost, MeshHost {
     private fun store() = File(app.filesDir, "net.json")
     fun init(c: Context) {
         if (inited) return; inited = true; app = c.applicationContext
-        cc = Nearby.getConnectionsClient(app); PhoneAudio.app = app
+        cc = Nearby.getConnectionsClient(app); PhoneAudio.app = app; Tether.init(app)
         myId = UUID.randomUUID().toString().take(8)
         try {
             val o = JSONObject(try { store().readText() } catch (e: Exception) { File(store().parentFile, "net.json.tmp").readText() })
@@ -196,11 +196,13 @@ object Net : LanHost, MeshHost {
         advOk = false; discOk = false; startAdv(); startDisc()
     }
     /** Network came on screen: retry a search that Android blocked while it was in the background. */
-    fun kick() { Bt.kick(); if (radios && btOn() && (!discOk || !advOk)) restart() }
+    // No "is Bluetooth on" checks here on purpose: Google's Nearby service can switch the radios on by itself when it is asked to search,
+    // so it keeps being asked even while the Bluetooth and Wi-Fi toggles are off.
+    fun kick() { Bt.kick(); if (radios && (!discOk || !advOk)) restart() }
     // Watchdog: retries advertising / searching only if they failed, and refreshes the search every 2 minutes so people are re-found.
     // (It used to stop and restart the search every 30 s, which cut off searches that were working.)
     private val tick = object : Runnable { override fun run() {
-        if (radios && btOn() && !Lan.quiet) {
+        if (radios && !Lan.quiet) {
             if (!advOk) startAdv()
             if (!discOk || ++ticks % 4 == 0) { try { cc.stopDiscovery() } catch (_: Exception) {}; startDisc() }
         }
@@ -252,7 +254,7 @@ object Net : LanHost, MeshHost {
             if (r.status.isSuccess) { NLog.add("Bluetooth: connected to $nm"); peers[id] = nm ?: "?|?"; status = "Connected to ${peers.size} device(s)"; Mesh.linksChanged(); onConnected(id); touch() }
             else { status = "Connection failed (${r.status.statusCode})"; NLog.add("Bluetooth: connection failed, code ${r.status.statusCode}"); ver++; retry(id) }
         }
-        override fun onDisconnected(id: String) { NLog.add("Bluetooth: disconnected ${peers[id]}"); peers.remove(id); pendingConn.remove(id); Mesh.linksChanged(); touch() }
+        override fun onDisconnected(id: String) { NLog.add("Bluetooth: disconnected ${peers[id]}"); Tether.linkDown(id); peers.remove(id); pendingConn.remove(id); Mesh.linksChanged(); touch() }
     }
     fun peerEp(deviceId: String) = peers.entries.firstOrNull { it.value.startsWith("$deviceId|") }?.key
     fun near(deviceId: String) = deviceId == myId || peerEp(deviceId) != null
@@ -266,6 +268,9 @@ object Net : LanHost, MeshHost {
     private fun send(id: String, o: JSONObject) {
         if (id.startsWith("lan:")) Lan.sendJson(id, o) else cc.sendPayload(id, Payload.fromBytes(o.toString().toByteArray()))
     }
+    /** For features that talk to one directly linked device (internet sharing). */
+    fun sendJsonTo(link: String, o: JSONObject) = send(link, o)
+    fun sendBinTo(link: String, b: ByteArray) = sendBin(link, b)
     private fun bcast(o: JSONObject, except: String? = null) = peers.keys.filter { it != except }.forEach { send(it, o) }
 
     private fun onConnected(ep: String) {
@@ -291,7 +296,8 @@ object Net : LanHost, MeshHost {
         override fun onPayloadReceived(ep: String, p: Payload) {
             if (p.type == Payload.Type.BYTES) {
                 val bb = p.asBytes()!!
-                if (bb.isNotEmpty() && (bb[0] == 0x41.toByte() || bb[0] == 0x56.toByte())) handleBin(ep, bb) else { try { handle(ep, JSONObject(String(bb))) } catch (_: Exception) {} }
+                if (bb.isNotEmpty() && bb[0] == 0x54.toByte()) Tether.onBin(ep, bb)
+                else if (bb.isNotEmpty() && (bb[0] == 0x41.toByte() || bb[0] == 0x56.toByte())) handleBin(ep, bb) else { try { handle(ep, JSONObject(String(bb))) } catch (_: Exception) {} }
             }
             else if (p.type == Payload.Type.FILE) {
                 filePay[p.id] = p
@@ -319,6 +325,7 @@ object Net : LanHost, MeshHost {
     }
 
     private fun handle(from: String, o: JSONObject) {
+        if (o.optString("k").startsWith("ns")) { Tether.handle(from, o); return }      // internet sharing
         when (o.getString("k")) {
             "g" -> if (mergeGroup(o.getJSONObject("d"))) bcast(o, from)
             "p" -> if (mergePost(o.getJSONObject("d"))) bcast(o, from)
@@ -1156,13 +1163,13 @@ object Net : LanHost, MeshHost {
     override val tmpDir: File get() = File(app.cacheDir, "lan").apply { mkdirs() }
     override fun runMain(r: () -> Unit) { h.post { r() } }
     override fun lanUp(link: String, who: String) { peers[link] = who; status = "Connected to ${peers.size} device(s)"; Mesh.linksChanged(); onConnected(link); touch() }
-    override fun lanDown(link: String) { peers.remove(link); Mesh.linksChanged(); touch() }
+    override fun lanDown(link: String) { Tether.linkDown(link); peers.remove(link); Mesh.linksChanged(); touch() }
     override fun lanJson(link: String, o: JSONObject) { try { handle(link, o) } catch (_: Exception) {} }
     override fun lanProgress(pid: Long, bytes: Long) {
         xfers[pid]?.let { x -> val t = x.optLong("total"); x.put("done", bytes); if (t > 0) x.put("pct", (bytes * 100 / t).toInt()); ver++ }
     }
     override fun lanBin(link: String, data: ByteArray) { handleBin(link, data) }
-    override fun lanVoice(link: String, data: ByteArray) { Mesh.handleBin(link, data) }
+    override fun lanVoice(link: String, data: ByteArray) { if (data[0] == 0x54.toByte()) Tether.onBin(link, data) else Mesh.handleBin(link, data) }
     override fun linkScore(link: String) = when { !link.startsWith("lan:") -> 1; Lan.via(link) == "Wi-Fi" -> 2; else -> 0 }
     fun connectIp(ip: String) { Lan.connectTo(ip.trim()) }
     private fun sendFileLan(ep: String, fid: String, f: File) {
@@ -1242,7 +1249,7 @@ object Net : LanHost, MeshHost {
         if (on) {
             try { cc.stopDiscovery() } catch (_: Exception) {}
             try { app.getSystemService(BluetoothManager::class.java)?.adapter?.cancelDiscovery() } catch (_: SecurityException) {}
-        } else if (radios && btOn()) startDisc()
+        } else if (radios) startDisc()
     }
     override fun meshSave() { save() }
     override fun meshData(src: String, o: JSONObject) {

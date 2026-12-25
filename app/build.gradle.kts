@@ -62,5 +62,6 @@ dependencies {
     // background remover: people model (bundled, fast) and the general u2netp model already in assets
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")
+    implementation("androidx.webkit:webkit:1.12.1")                         // internet sharing: browser traffic goes through the shared link
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

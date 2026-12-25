@@ -356,6 +356,10 @@ object Net : LanHost, MeshHost {
             }
             "fo" -> {   // someone offers us a file: accept only what we want, and only once
                 val fid = o.getString("fid"); val g = o.optString("g"); val kind = o.getString("kind")
+                if (kind == "hsb") {                                           // high speed transfer going over Bluetooth / Nearby: only the one we accepted
+                    if (!offers.containsKey(fid) && HighSpeed.expectsBt(o.optString("by"), o.optString("sid"))) { offers[fid] = o; send(from, JSONObject().put("k", "fa").put("fid", fid)) }
+                    return
+                }
                 if (kind == "dm") {                                            // a private file: accepted straight away, shown in the chat
                     if (fid !in declined && !haveFid(fid) && !offers.containsKey(fid)) {
                         offers[fid] = o; send(from, JSONObject().put("k", "fa").put("fid", fid))
@@ -537,6 +541,23 @@ object Net : LanHost, MeshHost {
     }
 
     private val dmOut = HashMap<String, Pair<File, String>>()
+    /** High speed transfer's Bluetooth / Nearby route: offers the files over the fastest direct link to [to]. */
+    fun sendHsFiles(to: String, sid: String, uris: List<Uri>, update: Int, chat: Boolean, done: (Boolean) -> Unit) {
+        Thread {
+            val files = ArrayList<Pair<String, File>>()
+            uris.forEach { u -> val fid = newFid(); try { files.add(fid to copyIn(u, fid)) } catch (_: Exception) {} }
+            h.post {
+                val ep = peerEp(to)
+                if (ep == null || files.size < uris.size) { files.forEach { it.second.delete() }; done(false); return@post }
+                files.forEach { (fid, f) ->
+                    dmOut[fid] = f to to
+                    send(ep, JSONObject().put("k", "fo").put("fid", fid).put("kind", "hsb").put("g", "").put("name", f.name.substringAfter('_')).put("size", f.length())
+                        .put("by", myId).put("byName", myName).put("sid", sid).put("upd", update).put("chat", chat))
+                }
+                done(true)
+            }
+        }.start()
+    }
     /** Offers files to one person over the link we already have (works with the PC app and over Bluetooth). */
     fun sendDmFiles(to: String, uris: List<Uri>, onDone: (String) -> Unit) {
         Thread {
@@ -653,6 +674,7 @@ object Net : LanHost, MeshHost {
     }
     private fun completeFile(pid: Long, off: JSONObject, dst: File, ok: Boolean) {
         val fid = off.getString("fid"); offers.remove(fid); pidFid.remove(pid)
+        if (off.optString("kind") == "hsb") { xfers[pid]?.put("state", if (ok) "done" else "failed"); ver++; HighSpeed.btFile(off, dst, ok); return }
         if (!ok) { xfers[pid]?.put("state", "failed"); ver++; return }
         val name = off.optString("name"); val g = off.optString("g")
         if (off.getString("kind") == "hf") {

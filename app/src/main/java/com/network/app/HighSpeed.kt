@@ -11,6 +11,7 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -37,7 +38,8 @@ import kotlin.random.Random
 /**
  * High speed transfer, phone to phone. The offer and the answer travel over the mesh; the files travel over one direct TCP connection.
  * The sender opens a private Wi-Fi Direct group (5 GHz where the phone allows it, Android 10+) and the receiver joins it with the
- * name and password from the offer. If that isn't possible, a shared Wi-Fi / hotspot is used instead.
+ * name and password from the offer. If that isn't possible, a shared Wi-Fi / hotspot is used instead. If neither works (Wi-Fi off,
+ * or no Wi-Fi connection could be made), the files go over the direct link the two devices already have: Bluetooth or Nearby.
  */
 @SuppressLint("MissingPermission")
 object HighSpeed {
@@ -55,6 +57,11 @@ object HighSpeed {
     private var chat = false
     private var update = 0
     private var peerName = ""
+    /** The files are going over the existing Bluetooth / Nearby link instead of Wi-Fi. */
+    @Volatile var viaBt = false
+        private set
+    private var btLeft = 0
+    private val btGot = ArrayList<Pair<String, File>>()
     @Volatile private var server: ServerSocket? = null
     @Volatile private var socket: Socket? = null
     @Volatile private var inOurGroup = false
@@ -63,7 +70,7 @@ object HighSpeed {
     private val h = Handler(Looper.getMainLooper())
 
     private fun tell(to: String, op: String, s: String, extra: JSONObject = JSONObject()) = Mesh.sendData(to, extra.put("k", "hs").put("op", op).put("sid", s))
-    private fun begin(s: String, who: String, isSender: Boolean) { sid = s; peer = who; sending = isSender; started = false; busy = true; Net.updateQuiet(); Net.ver++ }
+    private fun begin(s: String, who: String, isSender: Boolean) { sid = s; peer = who; sending = isSender; started = false; viaBt = false; busy = true; Net.updateQuiet(); Net.ver++ }
     private fun timeout(s: String, ms: Long, why: String) = h.postDelayed({ if (busy && sid == s && !started) finish(s, why) }, ms)
 
     fun send(to: String, uris: List<Uri>, inChat: Boolean = false) {
@@ -105,7 +112,7 @@ object HighSpeed {
                 return
             }
             // from a private chat: accepted straight away, like any other file in a chat (needs Wi-Fi on, otherwise we ask)
-            if (of.chat && wifiOn(Net.app)) { offer = of; accept(); Net.notify(of.name, "Sending you ${of.files} file${if (of.files == 1) "" else "s"}"); return }
+            if (of.chat) { offer = of; accept(); Net.notify(of.name, "Sending you ${of.files} file${if (of.files == 1) "" else "s"}"); return }
             offer = of; Net.notify(of.name, "Wants to send you ${of.files} file${if (of.files == 1) "" else "s"} (${sizeText(of.bytes)})")
             h.postDelayed({ if (offer === of) offer = null }, 58_000)
             return
@@ -117,23 +124,32 @@ object HighSpeed {
             "stop" -> finish(s, "Cancelled", false)
             "yes" -> if (sending && !started) {
                 started = true; status = "Connecting…"
-                if (o.optBoolean("pc")) serve(s, "", "") else host(s)      // a PC can't join a Wi-Fi Direct group: use the shared network
+                val canBt = o.optBoolean("bt") && Net.near(peer)
+                when {
+                    // no Wi-Fi on one side: go over the Bluetooth / Nearby link straight away
+                    canBt && (!o.optBoolean("wifi", true) || (!wifiOn(Net.app) && addresses().isEmpty())) -> startBt(s)
+                    o.optBoolean("pc") -> serve(s, "", "")      // a PC can't join a Wi-Fi Direct group: use the shared network
+                    else -> host(s)
+                }
             }
+            "bt" -> if (sending && started && !viaBt) { if (Net.near(peer)) startBt(s) else finish(s, "Couldn't connect. Turn on Wi-Fi and stay close") }
+            "fin" -> if (sending && viaBt) finish(s, DONE)
             "go" -> if (!sending && !started) { started = true; status = "Connecting…"; Thread { receive(s, o) }.start() }
+            "bt" -> if (!sending) { started = true; viaBt = true; status = "Receiving over Bluetooth…"; try { socket?.close() } catch (_: Exception) {}; Net.ver++ }
         }
     }
     fun accept() {
         val of = offer ?: return; offer = null
         if (busy) return
-        chat = of.chat; update = of.update; peerName = of.name; begin(of.sid, of.from, false); status = "Waiting for the sender…"
-        tell(of.from, "yes", of.sid); timeout(of.sid, 45_000, "The sender didn't start")
+        chat = of.chat; update = of.update; peerName = of.name; begin(of.sid, of.from, false); btLeft = of.files; status = "Waiting for the sender…"
+        tell(of.from, "yes", of.sid, JSONObject().put("wifi", wifiOn(Net.app)).put("bt", true)); timeout(of.sid, 45_000, "The sender didn't start")
     }
     fun decline() { offer?.let { tell(it.from, "no", it.sid) }; offer = null }
     fun cancel() = finish(sid, "Cancelled")
 
     private fun finish(s: String, msg: String, notifyPeer: Boolean = true) {
         if (!busy || s != sid) return
-        busy = false; status = msg
+        busy = false; status = msg; viaBt = false; btGot.clear()
         if (update > 0 && msg != DONE) Updates.status = msg
         if (sending && chat && msg == DONE) items.forEach { Net.addFileNote(peer, true, it.name, "") }
         if (notifyPeer && msg != DONE) tell(peer, "stop", s)
@@ -206,8 +222,37 @@ object HighSpeed {
                 }
                 din.readByte()                  // the receiver has everything
                 h.post { finish(s, DONE) }
-            } catch (_: Exception) { h.post { finish(s, "Transfer failed. Keep Wi-Fi on and stay close") } }
+            } catch (_: Exception) { h.post { if (!viaBt) finish(s, "Transfer failed. Keep Wi-Fi on and stay close") } }
         }.start()
+    }
+
+    // ------------------------------------------------------------ the Bluetooth / Nearby route
+    /** Sender: offer the files over the direct link (Net's file transfer, which works over Bluetooth, Nearby and Wi-Fi alike). */
+    private fun startBt(s: String) {
+        if (!busy || sid != s || viaBt) return
+        viaBt = true; status = "Sending over Bluetooth…"
+        try { server?.close() } catch (_: Exception) {}; server = null
+        if (inOurGroup) { inOurGroup = false; try { mgr?.removeGroup(ch, null) } catch (_: Exception) {} }
+        tell(peer, "bt", s)
+        Net.sendHsFiles(peer, s, items.map { it.uri }, update, chat) { ok -> if (!ok) finish(s, "Couldn't reach them over Bluetooth") }
+        Net.ver++
+    }
+    /** Receiver: whether a file offered over the link belongs to the transfer we accepted. */
+    fun expectsBt(from: String, s: String) = busy && !sending && s == sid && from == peer
+    /** Receiver: one file arrived (or failed) over the link. */
+    fun btFile(off: JSONObject, f: File, ok: Boolean) {
+        val s = off.optString("sid"); if (!expectsBt(off.optString("by"), s)) { if (!ok) f.delete(); return }
+        if (!ok) { f.delete(); finish(s, "Transfer failed. Stay close"); return }
+        val name = off.optString("name", "file"); val fid = off.optString("fid")
+        if (update > 0) { Updates.downloaded(f, update) }
+        else {
+            val inChat = chat; val who = peer; val label = peerName
+            Thread { val pub = Net.publicCopy(f, name, ""); h.post { Net.addReceived(fid, name, f.absolutePath, label, pub); if (inChat) Net.addFileNote(who, false, name, f.absolutePath) } }.start()
+        }
+        btGot.add(name to f)
+        if (btGot.size >= btLeft) {
+            tell(peer, "fin", s); Net.notify("High speed transfer", "Received ${btGot.size} file(s)"); finish(s, DONE)
+        }
     }
 
     private fun dial(ip: String, port: Int): Socket? {
@@ -236,6 +281,11 @@ object HighSpeed {
         if (c == null && ips != null) for (i in 0 until ips.length()) { c = dial(ips.getString(i), port); if (c != null) break }
         var part: File? = null
         try {
+            if (c == null && busy && sid == s && !viaBt && Net.near(peer)) {      // no Wi-Fi connection: ask for the files over Bluetooth instead
+                h.post { if (busy && sid == s && !viaBt) { viaBt = true; status = "Receiving over Bluetooth…"; tell(peer, "bt", s); Net.ver++ } }
+                return
+            }
+            if (viaBt) { c?.close(); return }
             val sock = c ?: throw java.io.IOException()
             if (!busy || sid != s) { sock.close(); return }
             socket = sock; sock.soTimeout = 30_000
@@ -268,7 +318,7 @@ object HighSpeed {
             h.post { Net.notify("High speed transfer", "Received ${got.size} file(s)"); finish(s, DONE) }
         } catch (_: Exception) {
             part?.delete()
-            h.post { finish(s, "Transfer failed. Keep Wi-Fi on and stay close") }
+            h.post { if (!viaBt) finish(s, "Transfer failed. Keep Wi-Fi on and stay close") }
         }
     }
 
@@ -294,7 +344,13 @@ object HighSpeed {
     val gate = LocalNeeds.current
     AlertDialog(onDismissRequest = {}, icon = { Icon(Icons.Filled.Bolt, null) }, title = { Text("${o.name} wants to send you files") },
         text = { Text("${o.files} file${if (o.files == 1) "" else "s"} · ${sizeText(o.bytes)}") },
-        confirmButton = { TextButton({ gate.ask(listOf(Need.WIFI), "Wi-Fi is needed to receive") { HighSpeed.accept() } }) { Text("Accept") } },
+        confirmButton = {
+            if (wifiOn(LocalContext.current)) TextButton({ HighSpeed.accept() }) { Text("Accept") }
+            else Row {
+                TextButton({ HighSpeed.accept() }) { Text("Use Bluetooth") }                       // slower, but works without Wi-Fi
+                TextButton({ gate.ask(listOf(Need.WIFI), "Turn on Wi-Fi for a faster transfer") { HighSpeed.accept() } }) { Text("Turn on Wi-Fi") }
+            }
+        },
         dismissButton = { TextButton({ HighSpeed.decline() }) { Text("Decline") } })
 }
 
@@ -322,7 +378,7 @@ object HighSpeed {
     val people = Mesh.reachable()
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us -> if (us.isNotEmpty()) HighSpeed.send(to, us) }
     Column(Modifier.fillMaxSize()) {
-        Header("High speed transfer", "Phone to phone over Wi-Fi", back)
+        Header("High speed transfer", "Over Wi-Fi Direct, Wi-Fi or Bluetooth", back)
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
             HighSpeedCard(Modifier.padding(bottom = 8.dp))
             if (!HighSpeed.busy && HighSpeed.status.isNotEmpty()) Small(HighSpeed.status, Modifier.padding(4.dp))
@@ -335,7 +391,9 @@ object HighSpeed {
                 }
             }
         }
-        Button({ gate.ask(listOf(Need.WIFI), "Turn on Wi-Fi to send fast") { pick.launch(arrayOf("*/*")) } },
+        val ctx = LocalContext.current
+        // Wi-Fi is much faster, so it's asked for; someone directly connected can still be sent to over Bluetooth if Wi-Fi stays off
+        Button({ if (!wifiOn(ctx) && Net.near(to)) pick.launch(arrayOf("*/*")) else gate.ask(listOf(Need.WIFI), "Turn on Wi-Fi to send fast") { pick.launch(arrayOf("*/*")) } },
             Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp).height(52.dp), enabled = !HighSpeed.busy && to in people) {
             Icon(Icons.Filled.Bolt, null); Spacer(Modifier.width(8.dp)); Text("Choose files")
         }

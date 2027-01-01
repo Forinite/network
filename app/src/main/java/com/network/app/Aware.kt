@@ -90,15 +90,26 @@ object Aware {
         val m = mgr() ?: run { state = "unsupported"; return }
         if (session != null || attaching) return
         if (!m.isAvailable) { state = "off"; return }
+        if (System.currentTimeMillis() < nextAttach) return
         attaching = true
+        Radio.aware(app, { attaching = false; if (session == null && !Hotspot.on) { attaching = true; join(m) } }, { attaching = false })
+    }
+    private var fails = 0
+    private var nextAttach = 0L
+    /** 30 s, 1 min, 2 min... at most 8 min between failed tries: each one can make the phone ask to turn something off. */
+    private fun failed() { fails++; nextAttach = System.currentTimeMillis() + (15_000L shl minOf(fails, 5)) }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    @RequiresApi(29)
+    private fun join(m: WifiAwareManager) {
         m.attach(object : AttachCallback() {
-            override fun onAttached(s: WifiAwareSession) { attaching = false; session = s; state = "ready"; NLog.add("Wi-Fi Aware: on"); discover(s) }
-            override fun onAttachFailed() { attaching = false; NLog.add("Wi-Fi Aware: couldn't start (Wi-Fi busy?), trying again soon") }
+            override fun onAttached(s: WifiAwareSession) { attaching = false; fails = 0; session = s; state = "ready"; NLog.add("Wi-Fi Aware: on"); discover(s) }
+            override fun onAttachFailed() { attaching = false; failed(); NLog.add("Wi-Fi Aware: couldn't start (Wi-Fi busy?), trying again later") }
         }, h)
     }
 
     /** The hotspot went on or off. A link that is already open stays for as long as Android keeps it. */
-    fun hotspot() { if (!started) return; if (!Hotspot.on) attach() else if (state != "linked") lost() }
+    fun hotspot() { if (!started) return; fails = 0; nextAttach = 0; if (!Hotspot.on) attach() else if (state != "linked") lost() }
 
     /** Wi-Fi went off, or Android stopped Aware (a hotspot or Wi-Fi Direct group can take the chip). */
     private fun lost() {

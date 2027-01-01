@@ -226,7 +226,7 @@ object Net : LanHost, MeshHost {
         h.postDelayed(this, 30000)
     } }
     private fun startAdv() {
-        cc.startAdvertising("$myId|$myName", SID, connLife, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).apply { if (Hotspot.on) setConnectionType(ConnectionType.NON_DISRUPTIVE) }.build())
+        cc.startAdvertising("$myId|$myName", SID, connLife, AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).apply { if (Hotspot.on || Radio.taken) setConnectionType(ConnectionType.NON_DISRUPTIVE) }.build())
             .addOnSuccessListener { advOk = true; status = "Searching for people nearby"; NLog.add("Bluetooth: advertising started"); ver++ }
             .addOnFailureListener { if (already(it, ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING)) advOk = true else { advOk = false; status = "Can't be found: ${it.message}"; NLog.add("Bluetooth: advertising FAILED: ${it.message}"); ver++ } }
     }
@@ -256,7 +256,7 @@ object Net : LanHost, MeshHost {
     }
     private fun request(id: String) {
         NLog.add("Bluetooth: connecting to ${seen[id]}"); lastRequest = System.currentTimeMillis()
-        cc.requestConnection("$myId|$myName", id, connLife, ConnectionOptions.Builder().apply { if (Hotspot.on) setConnectionType(ConnectionType.NON_DISRUPTIVE) }.build()).addOnFailureListener { status = "Connect failed: ${it.message}"; NLog.add("Bluetooth: connect request FAILED: ${it.message}"); ver++; retry(id) }
+        cc.requestConnection("$myId|$myName", id, connLife, ConnectionOptions.Builder().apply { if (Hotspot.on || Radio.taken) setConnectionType(ConnectionType.NON_DISRUPTIVE) }.build()).addOnFailureListener { status = "Connect failed: ${it.message}"; NLog.add("Bluetooth: connect request FAILED: ${it.message}"); ver++; retry(id) }
     }
     private fun retry(id: String) {      // try again soon while the device is still around: 2 s, 4 s, 8 s ... at most 30 s
         val n0 = (retries[id] ?: 0) + 1; retries[id] = n0

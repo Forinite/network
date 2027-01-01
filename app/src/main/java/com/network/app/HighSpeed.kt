@@ -329,12 +329,14 @@ object HighSpeed {
     private fun receive(s: String, o: JSONObject) {
         val port = o.getInt("port"); val ssid = o.optString("ssid")
         var c: Socket? = null
-        if (ssid.isNotEmpty()) h.post { WifiDirect.release {
+        val join = { WifiDirect.release {
             if (busy && sid == s && p2p() && Build.VERSION.SDK_INT >= 29) {
                 val cfg = WifiP2pConfig.Builder().setNetworkName(ssid).setPassphrase(o.getString("pass")).enablePersistentMode(false).build()
                 mgr!!.connect(ch!!, cfg, action({ inOurGroup = true }, {}))
             }
         } }
+        // a transfer that started by itself (chat or group) must not make the phone ask to turn something off
+        if (ssid.isNotEmpty()) h.post { if (chat || gid.isNotEmpty()) Radio.direct(Net.app, { join() }) else join() }
         val ips = o.optJSONArray("ips")
         // the private Wi-Fi Direct group is fastest; after ~3 s the shared network is tried as well, and whichever answers first is used
         if (ssid.isNotEmpty()) {

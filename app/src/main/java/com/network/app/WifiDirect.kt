@@ -158,7 +158,8 @@ object WifiDirect {
     }
 
     /** Groups our own fast transfers left behind block new connections: remove them. Anything else (printers, casting) is left alone. */
-    private fun clearLeftovers() {
+    private fun clearLeftovers() = Radio.direct(app, { removeLeftovers() })
+    private fun removeLeftovers() {
         val m = mgr ?: return; val c = ch ?: return
         try { m.requestGroupInfo(c) { g -> if (g != null && (g.networkName.startsWith("DIRECT-nw-") || g.networkName.startsWith(AUTO)) && !HighSpeed.busy && !hosting) m.removeGroup(c, ok()) } } catch (_: Exception) {}
     }
@@ -202,7 +203,13 @@ object WifiDirect {
     }
 
     private val autoLoop = object : Runnable { override fun run() { auto(); h.postDelayed(this, 10_000) } }
-    private fun auto() { try { decide() } catch (e: Exception) { NLog.add("Wi-Fi Direct: ${e.message}") } }
+    private fun auto() {
+        if (!enabled || !wifiOn(app) || Hotspot.on || System.currentTimeMillis() < searchNext) return
+        Radio.direct(app, { try { decide() } catch (e: Exception) { NLog.add("Wi-Fi Direct: ${e.message}") } })
+    }
+    private var searchFails = 0
+    private var searchNext = 0L
+    private fun searchFailed() { searchFails++; searchNext = System.currentTimeMillis() + (15_000L shl minOf(searchFails, 5)) }
 
     private fun decide() {
         val m = mgr ?: return; val c = ch ?: return
@@ -289,7 +296,11 @@ object WifiDirect {
         safeTick()
         h.postDelayed(this, if (Net.peers.isEmpty() && !inGroup) 15_000 else 90_000)
     } }
-    private fun safeTick() { try { tick() } catch (e: Exception) { NLog.add("Wi-Fi Direct: ${e.message}") } }
+    private fun safeTick() {
+        if (!enabled || !wifiOn(app) || Hotspot.on) { try { tick() } catch (_: Exception) {}; return }     // only updates the state
+        if (System.currentTimeMillis() < searchNext) return
+        Radio.direct(app, { try { tick() } catch (e: Exception) { NLog.add("Wi-Fi Direct: ${e.message}") } }, { state = "ready" })
+    }
 
     private fun tick() {
         val m = mgr ?: return; val c = ch ?: return
@@ -315,13 +326,14 @@ object WifiDirect {
         val alone = Net.peers.isEmpty()
         // discoverable (and searching) all the time we are alone; while connected some other way, only now and then so others can still find us
         m.discoverPeers(c, ok({
+            searchFails = 0
             if (!alone) return@ok
             m.clearServiceRequests(c, ok({
                 m.addServiceRequest(c, WifiP2pDnsSdServiceRequest.newInstance(), ok({
                     m.discoverServices(c, ok({ state = "searching" }, { r -> NLog.add("Wi-Fi Direct: search failed ($r)") }))
                 }))
             }))
-        }, { r -> NLog.add("Wi-Fi Direct: discovery failed ($r)") }))
+        }, { r -> searchFailed(); NLog.add("Wi-Fi Direct: discovery failed ($r)") }))
     }
 
     /** Phones that can use an automatic group don't need an invitation, unless that keeps failing. */
@@ -331,8 +343,8 @@ object WifiDirect {
     private fun maybeConnect(addr: String, id: String) {
         if (!enabled || Hotspot.on || Lan.quiet || inGroup || creating || joining != null || Net.peers.isNotEmpty() || Net.myId > id || connectingTo != null) return
         if (automatic(id)) return
-        val t = System.currentTimeMillis(); if (t - (lastAsk[addr] ?: 0L) < 90_000) return
-        connect(addr)
+        val t = System.currentTimeMillis(); if (t < searchNext || t - (lastAsk[addr] ?: 0L) < 90_000) return
+        Radio.direct(app, { if (!Lan.quiet && Net.peers.isEmpty()) connect(addr) })
     }
 
     /** Starts a connection to a found phone. Also used from the app when someone taps a device. */
@@ -353,7 +365,7 @@ object WifiDirect {
     /** The hotspot went on or off: with it on, nothing here asks Android for the Wi-Fi Direct radio (see [Hotspot]). */
     fun hotspot() {
         if (!started) return
-        creating = false; joining = null; connectingTo = null
+        creating = false; joining = null; connectingTo = null; searchFails = 0; searchNext = 0
         if (Hotspot.on) devices.clear() else { advertised = false; hostNext = 0; hostFails = 0; if (enabled) state = "ready" }
         announce()
     }

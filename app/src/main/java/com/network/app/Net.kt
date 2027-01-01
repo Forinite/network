@@ -84,7 +84,7 @@ object Net : LanHost, MeshHost {
             o.optJSONArray("gfiles")?.objs()?.let { gfiles.addAll(it) }
             o.optJSONArray("qr")?.objs()?.forEach { qrShares[it.getString("fid")] = it }
             fun strs(k: String) = o.optJSONArray(k)?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
-            autoAccept.addAll(strs("auto")); declined.addAll(strs("declined")); histShared.addAll(strs("hshared"))
+            autoAccept.addAll(strs("auto")); alerts.addAll(strs("alerts")); declined.addAll(strs("declined")); histShared.addAll(strs("hshared"))
             o.optJSONObject("hstate")?.let { hs -> hs.keys().forEach { histState[it] = hs.getString(it) } }
             Mesh.ringIncoming = o.optBoolean("ring", true); WifiDirect.enabled = o.optBoolean("wfd", true); onboarded = o.optBoolean("onb")
             o.optJSONObject("read")?.let { r -> r.keys().forEach { lastRead[it] = r.getLong(it) } }
@@ -112,7 +112,7 @@ object Net : LanHost, MeshHost {
             .put("history", JSONArray(history.values.toList())).put("incoming", JSONArray(incoming))
             .put("received", JSONArray(received)).put("gfiles", JSONArray(gfiles)).put("qr", JSONArray(qrShares.values.toList()))
             .put("auto", JSONArray(autoAccept.toList())).put("declined", JSONArray(declined.toList())).put("hshared", JSONArray(histShared.toList())).put("hstate", JSONObject(histState as Map<*, *>))
-            .put("ring", Mesh.ringIncoming).put("wfd", WifiDirect.enabled).put("onb", onboarded).put("read", JSONObject(lastRead as Map<*, *>))
+            .put("alerts", JSONArray(alerts.toList())).put("ring", Mesh.ringIncoming).put("wfd", WifiDirect.enabled).put("onb", onboarded).put("read", JSONObject(lastRead as Map<*, *>))
             .put("friends", JSONArray(friends.map { JSONObject().put("id", it.key).put("name", it.value) })).toString()
     private fun touch() { ver++; save(); ShareTargets.refresh() }
     /** First-run setup (name, then switching things on) has been shown. */
@@ -272,7 +272,7 @@ object Net : LanHost, MeshHost {
             if (r.status.isSuccess) { retries.remove(id); NLog.add("Bluetooth: connected to $nm"); peers[id] = nm ?: "?|?"; status = "Connected to ${peers.size} device(s)"; Mesh.linksChanged(); onConnected(id); touch() }
             else { status = "Connection failed (${r.status.statusCode})"; NLog.add("Bluetooth: connection failed, code ${r.status.statusCode}"); ver++; retry(id) }
         }
-        override fun onDisconnected(id: String) { NLog.add("Bluetooth: disconnected ${peers[id]}"); Tether.linkDown(id); peers.remove(id); pendingConn.remove(id); Mesh.linksChanged(); touch() }
+        override fun onDisconnected(id: String) { NLog.add("Bluetooth: disconnected ${peers[id]}"); Tether.linkDown(id); left(id); peers.remove(id); pendingConn.remove(id); Mesh.linksChanged(); touch() }
     }
     /** Nearby is in the middle of connecting to someone. */
     fun connecting(): Boolean {
@@ -304,9 +304,13 @@ object Net : LanHost, MeshHost {
 
     private fun onConnected(ep: String) {
         val pid = peers[ep]!!.substringBefore('|')
+        // a second link to someone already here, or a link that dropped for a moment, is not them "coming close" again
+        val arrived = peers.values.count { it.startsWith("$pid|") } == 1 && System.currentTimeMillis() - (lastNear[pid] ?: 0L) > 5 * 60_000
+        val alerted = arrived && pid in alerts
+        if (alerted) { val n = peers[ep]!!.substringAfter('|'); notify("$n is close", "You asked to be told when they are nearby"); log("$n came close") }
         if (friends.containsKey(pid)) {
             val pn = peers[ep]!!.substringAfter('|'); friends[pid] = pn
-            notify("Friend nearby", "$pn is in range"); log("Friend $pn came in range")
+            if (!alerted) notify("Friend nearby", "$pn is in range"); log("Friend $pn came in range")
         }
         groups.values.forEach { send(ep, w("g", it)) }
         posts.values.forEach { send(ep, w("p", it)) }
@@ -468,6 +472,13 @@ object Net : LanHost, MeshHost {
     }
 
     // ---------- posts ----------
+    /** People to tell the user about when they come into range. */
+    val alerts = mutableSetOf<String>()
+    private val lastNear = HashMap<String, Long>()
+    private fun left(link: String) { peers[link]?.let { lastNear[it.substringBefore('|')] = System.currentTimeMillis() } }
+    /** Returns whether the alert is now on. */
+    fun toggleAlert(id: String): Boolean { val on = alerts.add(id); if (!on) alerts.remove(id); touch(); return on }
+
     private fun mergePost(d: JSONObject): Boolean {
         val id = d.getString("id"); val ex = posts[id]
         if (ex == null) { posts[id] = d; touch(); return true }
@@ -1232,6 +1243,7 @@ object Net : LanHost, MeshHost {
     override fun runMain(r: () -> Unit) { h.post { r() } }
     override fun lanUp(link: String, who: String) { peers[link] = who; status = "Connected to ${peers.size} device(s)"; Mesh.linksChanged(); onConnected(link); touch() }
     override fun lanDown(link: String) {
+        left(link)
         // a file cut off by the link closing won't finish: don't leave it "active" for ever
         xfers.values.forEach { if (it.optString("ep") == link && it.optString("state") == "active") it.put("state", "failed") }
         Tether.linkDown(link); peers.remove(link); Mesh.linksChanged(); touch()

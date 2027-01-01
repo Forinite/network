@@ -89,6 +89,9 @@
         <!-- background Bluetooth LE search results: Android wakes Network through this, even when it isn't running -->
         <receiver android:name=".BleSeen" android:exported="false" />
         <!-- offers to download a video when its link is copied; off until the person turns it on -->
+        <service android:name=".StatusWatchService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Shows a small save button over WhatsApp when a status video is fetched or opened. It must keep running to notice it." />
+        </service>
         <service android:name=".CopyWatchService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Shows a floating card that offers to download a video when the user copies its link. It must keep running to notice the copy." />
         </service>

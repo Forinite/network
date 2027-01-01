@@ -46,6 +46,9 @@ object HighSpeed {
     @Volatile var busy = false
         private set
     var status by mutableStateOf("")
+    /** An app update is moving over Wi-Fi right now. */
+    var fast by mutableStateOf(false)
+        private set
     class Offer(val from: String, val name: String, val sid: String, val files: Int, val bytes: Long, val chat: Boolean, val update: Int)
     var offer by mutableStateOf<Offer?>(null)
     private class Item(val uri: Uri, val name: String, val size: Long)
@@ -155,7 +158,7 @@ object HighSpeed {
 
     private fun finish(s: String, msg: String, notifyPeer: Boolean = true) {
         if (!busy || s != sid) return
-        busy = false; status = msg; viaBt = false; btGot.clear()
+        busy = false; fast = false; status = msg; viaBt = false; btGot.clear()
         if (update > 0 && msg != DONE) Updates.status = msg
         if (sending && chat && msg == DONE) items.forEach { Net.addFileNote(peer, true, it.name, "") }
         if (notifyPeer && msg != DONE) tell(peer, "stop", s)
@@ -218,6 +221,7 @@ object HighSpeed {
                 val c = ss.accept(); socket = c; c.soTimeout = 30_000; c.sendBufferSize = 1 shl 20
                 val din = DataInputStream(c.getInputStream()); val out = DataOutputStream(c.getOutputStream())
                 if (din.readUTF() != token) throw SecurityException()
+                h.post { if (busy && sid == s) fast = update > 0 }
                 out.writeInt(list.size)
                 val buf = ByteArray(1 shl 19)
                 for (it in list) {
@@ -302,6 +306,7 @@ object HighSpeed {
             socket = sock; sock.soTimeout = 30_000
             val din = DataInputStream(sock.getInputStream()); val out = DataOutputStream(sock.getOutputStream())
             out.writeUTF(o.getString("token")); out.flush()
+            h.post { if (busy && sid == s) fast = update > 0 }
             val count = din.readInt(); val version = update; val inChat = chat; val who = peer; val label = peerName; val buf = ByteArray(1 shl 19)
             val got = ArrayList<Triple<String, String, File>>()
             h.post { status = "Receiving…" }

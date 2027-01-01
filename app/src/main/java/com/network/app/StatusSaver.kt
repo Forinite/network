@@ -61,6 +61,10 @@ object StatusSaver {
         if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
         else ContextCompat.checkSelfPermission(c, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
+    /** Every place statuses can be kept, whether or not it exists yet. */
+    fun folders(): List<File> = roots.flatMap { it.second }.map { File(Environment.getExternalStorageDirectory(), it) }
+    fun isVideo(f: File) = f.extension.lowercase() in videoExt
+
     fun list(app: String): List<Item> {
         val base = Environment.getExternalStorageDirectory()
         val out = ArrayList<Item>()
@@ -121,6 +125,7 @@ object StatusSaver {
         Header("Status saver", null, back) {
             IconButton({ tick++ }) { Icon(Icons.Filled.Refresh, "Refresh") }
         }
+        StatusWatchRow()
         Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             StatusSaver.apps.forEach { a -> FilterChip(app == a, { app = a }, { Text(a) }) }
         }
@@ -149,6 +154,35 @@ object StatusSaver {
                 items(shown, key = { it.file.absolutePath }) { StatusTile(it) }
             }
         }
+    }
+}
+
+/** Switch for the small save button that appears over WhatsApp (see StatusWatch). */
+@Composable private fun StatusWatchRow() {
+    val ctx = LocalContext.current
+    var waiting by remember { mutableStateOf(false) }         // sent to Android's settings to allow the overlay
+    var back by remember { mutableIntStateOf(0) }
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) back++ }
+        owner.lifecycle.addObserver(o); onDispose { owner.lifecycle.removeObserver(o) }
+    }
+    LaunchedEffect(back) { if (waiting && Settings.canDrawOverlays(ctx)) { waiting = false; StatusWatch.set(ctx, true) } else StatusWatch.load(ctx) }
+    val on = back >= 0 && StatusWatch.on && StatusWatch.allowed(ctx)
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Save button over WhatsApp")
+                Text("Shows a small preview of a status video with a save button", style = MaterialTheme.typography.bodySmall)
+            }
+            Switch(on, { v ->
+                if (!v) StatusWatch.set(ctx, false)
+                else if (!StatusSaver.allowed(ctx)) Toast.makeText(ctx, "Allow access to files first", Toast.LENGTH_SHORT).show()
+                else if (Settings.canDrawOverlays(ctx)) StatusWatch.set(ctx, true)
+                else { waiting = true; CopyWatch.askPermission(ctx) }
+            })
+        }
+        if (on) TextButton({ try { ctx.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) } catch (_: Exception) {} }) { Text("Allow usage access so it only shows over WhatsApp") }
     }
 }
 

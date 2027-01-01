@@ -68,7 +68,7 @@ class MainActivity : ComponentActivity() {
         val crashFile = File(filesDir, "crash.txt")
         if (Thread.getDefaultUncaughtExceptionHandler() !is CrashSaver) Thread.setDefaultUncaughtExceptionHandler(CrashSaver(crashFile, Thread.getDefaultUncaughtExceptionHandler()))
         val crash = try { if (crashFile.exists()) crashFile.readText() else null } catch (_: Exception) { null }
-        Net.init(this); Updates.load()
+        Net.init(this); Updates.load(); StatusWatch.load(this)
         if (s == null) Incoming.handle(this, intent)      // started from another app's Share / Open with
         setContent { NetTheme { Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             NeedsHost { App() }
@@ -699,7 +699,13 @@ private sealed class ChatRow { class Day(val label: String) : ChatRow(); class M
 @Composable fun FeedTab(dm: (String) -> Unit) {
     rv(); val cs = MaterialTheme.colorScheme
     var cf by remember { mutableStateOf<String?>(null) }; var draft by remember { mutableStateOf("") }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
+    val ctx = LocalContext.current
+    val list = androidx.compose.foundation.lazy.rememberLazyListState()
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
+    var posted by remember { mutableIntStateOf(0) }
+    LaunchedEffect(posted) { if (posted > 0) list.animateScrollToItem(0) }
+    LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
+        val changes = Net.ver   // read here, or the list isn't told that posts changed until the screen is opened again
         item { Box(Modifier.offset(x = (-16).dp)) { TabTitle("Feed") } }
         item {
             Panel(Modifier.fillMaxWidth()) {
@@ -709,7 +715,7 @@ private sealed class ChatRow { class Day(val label: String) : ChatRow(); class M
                         TextField(draft, { draft = it }, Modifier.fillMaxWidth(), placeholder = { Text("Share something with people nearby") }, minLines = 2,
                             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                             colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent))
-                        if (draft.isNotBlank()) Button({ Net.post(draft.trim()); draft = "" }, Modifier.align(Alignment.End)) { Text("Post") }
+                        if (draft.isNotBlank()) Button({ Net.post(draft.trim()); draft = ""; focus.clearFocus(); posted++ }, Modifier.align(Alignment.End)) { Text("Post") }
                     }
                 }
             }
@@ -726,6 +732,13 @@ private sealed class ChatRow { class Day(val label: String) : ChatRow(); class M
                         Column(Modifier.weight(1f)) {
                             Text(if (by == Net.myId) "You" else p.getString("byName"), fontWeight = FontWeight.SemiBold)
                             Small(ago(p.getLong("t")))
+                        }
+                        if (by != Net.myId) {
+                            val alert = by in Net.alerts
+                            IconButton({
+                                val name = p.getString("byName")
+                                toast(ctx, if (!Net.toggleAlert(by)) "Alert for $name is off" else if (Net.near(by)) "$name is close now. You'll be told when they come back" else "You'll be told when $name is close")
+                            }) { Icon(if (alert) Icons.Filled.NotificationsActive else Icons.Filled.NotificationsNone, if (alert) "Stop alerting me" else "Alert me when close", tint = if (alert) cs.primary else cs.onSurfaceVariant) }
                         }
                         if (by != Net.myId && !Net.friends.containsKey(by)) IconButton({ Net.addFriend(by, p.getString("byName")) }) { Icon(Icons.Filled.PersonAdd, "Add friend", tint = cs.onSurfaceVariant) }
                     }

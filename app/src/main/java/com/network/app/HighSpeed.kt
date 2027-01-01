@@ -49,7 +49,8 @@ object HighSpeed {
     /** An app update is moving over Wi-Fi right now. */
     var fast by mutableStateOf(false)
         private set
-    class Offer(val from: String, val name: String, val sid: String, val files: Int, val bytes: Long, val chat: Boolean, val update: Int)
+    class Offer(val from: String, val name: String, val sid: String, val files: Int, val bytes: Long, val chat: Boolean, val update: Int,
+        val gid: String = "", val fids: List<String> = emptyList(), val skip: JSONArray = JSONArray())
     var offer by mutableStateOf<Offer?>(null)
     private class Item(val uri: Uri, val name: String, val size: Long)
     private var items = listOf<Item>()
@@ -60,6 +61,40 @@ object HighSpeed {
     private var chat = false
     private var update = 0
     private var peerName = ""
+    private var gid = ""                        // set while a group's files are moving
+    private var fids = listOf<String>()
+    private var skip = JSONArray()              // members the sender is serving itself: don't pass the file on to them
+    /** Smaller than this, the link we already have is quicker than setting up Wi-Fi Direct. */
+    const val FAST_MIN = 1L * 1024 * 1024
+
+    // ------------------------------------------------------------ group files: one member after another
+    private class Job(val to: String, val gid: String, val recs: MutableList<JSONObject>)
+    private val queue = ArrayList<Job>()
+    private var job: Job? = null
+    private val held = HashSet<String>()        // "member|fid": queued or moving here, so not offered over the slow link too
+    fun holds(member: String, fid: String) = "$member|$fid" in held
+
+    /** Main thread. */
+    fun queueGroup(to: String, rec: JSONObject) {
+        held.add("$to|${rec.getString("fid")}")
+        val g = rec.getString("g")
+        (queue.firstOrNull { it.to == to && it.gid == g } ?: Job(to, g, mutableListOf()).also { queue.add(it) }).recs.add(rec)
+        later()
+    }
+    private val nextJob = Runnable { next() }
+    private fun later() { h.removeCallbacks(nextJob); h.postDelayed(nextJob, 1500) }     // lets the last group close and picked files gather
+    private fun next() {
+        if (queue.isEmpty()) return
+        // wait: a new Wi-Fi Direct group would cut off files still moving on the current links
+        if (busy || offer != null || Net.moving()) { later(); return }
+        val j = queue.removeAt(0)
+        if (!Net.near(j.to)) { release(j); later(); return }        // they get it when they next connect
+        val list = j.recs.map { val f = File(it.getString("path")); Item(Uri.fromFile(f), it.getString("name"), f.length()) }
+        val others = JSONArray((queue.filter { it.gid == j.gid }.map { it.to } + j.to).distinct())
+        job = j
+        offerItems(j.to, list, false, 0, j.gid, j.recs.map { it.getString("fid") }, others)
+    }
+    private fun release(j: Job) = j.recs.forEach { held.remove("${j.to}|${it.getString("fid")}") }
     /** The files are going over the existing Bluetooth / Nearby link instead of Wi-Fi. */
     @Volatile var viaBt = false
         private set
@@ -100,10 +135,10 @@ object HighSpeed {
         val f = File(Net.app.applicationInfo.sourceDir)
         offerItems(to, listOf(Item(Uri.fromFile(f), "Network.apk", f.length())), false, version)
     }
-    private fun offerItems(to: String, list: List<Item>, inChat: Boolean, version: Int) {
+    private fun offerItems(to: String, list: List<Item>, inChat: Boolean, version: Int, group: String = "", ids: List<String> = emptyList(), others: JSONArray = JSONArray()) {
         val s = UUID.randomUUID().toString().take(8)
-        items = list; chat = inChat; update = version; begin(s, to, true)
-        val info = JSONObject().put("name", Net.myName).put("n", list.size).put("bytes", list.sumOf { it.size }).put("chat", inChat).put("update", version)
+        items = list; chat = inChat; update = version; gid = group; fids = ids; begin(s, to, true)
+        val info = JSONObject().put("name", Net.myName).put("n", list.size).put("bytes", list.sumOf { it.size }).put("chat", inChat).put("update", version).put("g", group).put("fids", JSONArray(ids)).put("skip", others)
         if (!tell(to, "offer", s, info)) { finish(s, "That device isn't connected"); return }
         status = "Waiting for ${Mesh.reachable()[to]?.first ?: "them"}…"
         timeout(s, 60_000, "No answer")
@@ -114,13 +149,19 @@ object HighSpeed {
         val s = o.optString("sid"); val op = o.optString("op")
         if (op == "offer") {
             if (busy || offer != null) { tell(src, "no", s); return }
-            val of = Offer(src, o.optString("name", "Someone"), s, o.optInt("n"), o.optLong("bytes"), o.optBoolean("chat"), o.optInt("update"))
+            val ids = o.optJSONArray("fids")
+            val of = Offer(src, o.optString("name", "Someone"), s, o.optInt("n"), o.optLong("bytes"), o.optBoolean("chat"), o.optInt("update"),
+                o.optString("g"), (0 until (ids?.length() ?: 0)).map { ids!!.getString(it).filter { c -> c.isLetterOrDigit() || c == '-' } }, o.optJSONArray("skip") ?: JSONArray())
             if (of.update > 0) {            // only an update we asked for, and then without a second question
                 if (Updates.expecting(src, of.update)) { offer = of; accept() } else tell(src, "no", s)
                 return
             }
             // from a private chat: accepted straight away, like any other file in a chat (needs Wi-Fi on, otherwise we ask)
             if (of.chat) { offer = of; accept(); Net.notify(of.name, "Sending you ${of.files} file${if (of.files == 1) "" else "s"}"); return }
+            if (of.gid.isNotEmpty()) {          // group files: same rule as before, small ones (or "download everything") start by themselves
+                if (of.gid !in Net.joined) { tell(src, "no", s); return }
+                if (of.bytes <= Net.AUTO_MAX || of.gid in Net.autoAccept) { offer = of; accept(); return }
+            }
             offer = of; Net.notify(of.name, "Wants to send you ${of.files} file${if (of.files == 1) "" else "s"} (${sizeText(of.bytes)})")
             h.postDelayed({ if (offer === of) offer = null }, 58_000)
             return
@@ -134,6 +175,8 @@ object HighSpeed {
                 started = true; status = "Connecting…"
                 val canBt = o.optBoolean("bt") && Net.near(peer)
                 when {
+                    // a group file to a PC, or to a phone with Wi-Fi off, goes the ordinary group way
+                    gid.isNotEmpty() && (o.optBoolean("pc") || !o.optBoolean("wifi", true)) -> finish(s, USE_LINK)
                     // no Wi-Fi on one side: go over the Bluetooth / Nearby link straight away
                     canBt && (!o.optBoolean("wifi", true) || (!wifiOn(Net.app) && addresses().isEmpty())) -> startBt(s)
                     o.optBoolean("pc") -> serve(s, "", "")      // a PC can't join a Wi-Fi Direct group: use the shared network
@@ -141,7 +184,7 @@ object HighSpeed {
                     else -> host(s)
                 }
             }
-            "bt" -> if (sending && started && !viaBt) { if (Net.near(peer)) startBt(s) else finish(s, "Couldn't connect. Turn on Wi-Fi and stay close") }
+            "bt" -> if (sending && started && !viaBt) { if (gid.isNotEmpty()) finish(s, USE_LINK) else if (Net.near(peer)) startBt(s) else finish(s, "Couldn't connect. Turn on Wi-Fi and stay close") }
             "fin" -> if (sending && viaBt) finish(s, DONE)
             "go" -> if (!sending && !started) { started = true; status = "Connecting…"; Thread { receive(s, o) }.start() }
             "bt" -> if (!sending) { started = true; viaBt = true; status = "Receiving over Bluetooth…"; try { socket?.close() } catch (_: Exception) {}; Net.ver++ }
@@ -150,11 +193,11 @@ object HighSpeed {
     fun accept() {
         val of = offer ?: return; offer = null
         if (busy) return
-        chat = of.chat; update = of.update; peerName = of.name; begin(of.sid, of.from, false); btLeft = of.files; status = "Waiting for the sender…"
+        chat = of.chat; update = of.update; peerName = of.name; gid = of.gid; fids = of.fids; skip = of.skip; begin(of.sid, of.from, false); btLeft = of.files; status = "Waiting for the sender…"
         tell(of.from, "yes", of.sid, JSONObject().put("wifi", wifiUsable(Net.app)).put("hotspot", Hotspot.on).put("bt", true)); timeout(of.sid, 45_000, "The sender didn't start")
     }
     fun decline() { offer?.let { tell(it.from, "no", it.sid) }; offer = null }
-    fun cancel() = finish(sid, "Cancelled")
+    fun cancel() { queue.forEach { release(it) }; queue.clear(); finish(sid, "Cancelled") }
 
     private fun finish(s: String, msg: String, notifyPeer: Boolean = true) {
         if (!busy || s != sid) return
@@ -162,11 +205,19 @@ object HighSpeed {
         if (update > 0 && msg != DONE) Updates.status = msg
         if (sending && chat && msg == DONE) items.forEach { Net.addFileNote(peer, true, it.name, "") }
         if (notifyPeer && msg != DONE) tell(peer, "stop", s)
+        val j = job; job = null
+        if (j != null) {
+            release(j)
+            if (msg == DONE) j.recs.forEach { Net.fileDelivered(it.getString("fid")) }
+            else if (msg != "Cancelled") Net.offerAgain(j.to, j.recs)     // fall back to the slow link
+        }
+        if (queue.isNotEmpty()) later()
         try { server?.close() } catch (_: Exception) {}; try { socket?.close() } catch (_: Exception) {}; server = null; socket = null
         if (inOurGroup) { inOurGroup = false; try { mgr?.removeGroup(ch, null) } catch (_: Exception) {} }
         Net.updateQuiet(); Net.ver++
     }
     private const val DONE = "Transfer complete"
+    private const val USE_LINK = "Sending over the current link"
 
     private fun p2p(): Boolean {
         if (Build.VERSION.SDK_INT < 29 || !WifiDirect.permitted(Net.app) || !wifiOn(Net.app) || Hotspot.on) return false
@@ -307,12 +358,12 @@ object HighSpeed {
             val din = DataInputStream(sock.getInputStream()); val out = DataOutputStream(sock.getOutputStream())
             out.writeUTF(o.getString("token")); out.flush()
             h.post { if (busy && sid == s) fast = update > 0 }
-            val count = din.readInt(); val version = update; val inChat = chat; val who = peer; val label = peerName; val buf = ByteArray(1 shl 19)
+            val count = din.readInt(); val version = update; val group = gid; val ids = fids; val others = skip; val from = peer; val inChat = chat; val who = peer; val label = peerName; val buf = ByteArray(1 shl 19)
             val got = ArrayList<Triple<String, String, File>>()
             h.post { status = "Receiving…" }
-            repeat(count) {
+            repeat(count) { index ->
                 val name = din.readUTF().replace('/', '_').replace('\\', '_').takeLast(120); val size = din.readLong()
-                val fid = UUID.randomUUID().toString().take(8)
+                val fid = ids.getOrNull(index)?.takeIf { group.isNotEmpty() } ?: UUID.randomUUID().toString().take(8)
                 val f = File(File(Net.app.filesDir, "in").apply { mkdirs() }, "${fid}_$name"); part = f
                 val m = Meter(name, size, false)
                 try {
@@ -324,6 +375,7 @@ object HighSpeed {
                 m.end(true); part = null; got.add(Triple(fid, name, f))
                 // save each finished file even if a later one fails
                 if (version > 0) h.post { Updates.downloaded(f, version) }
+                else if (group.isNotEmpty()) h.post { Net.addGroupReceived(fid, name, f, group, from, label, others) }
                 else Thread {
                     val pub = Net.publicCopy(f, name, "")
                     h.post { Net.addReceived(fid, name, f.absolutePath, label, pub); if (inChat) Net.addFileNote(who, false, name, f.absolutePath) }

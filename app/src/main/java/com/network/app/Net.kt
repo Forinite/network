@@ -550,8 +550,31 @@ object Net : LanHost, MeshHost {
     }
     private fun offer(ep: String, fid: String, kind: String, g: String, name: String, size: Long) =
         send(ep, JSONObject().put("k", "fo").put("fid", fid).put("kind", kind).put("g", g).put("name", name).put("size", size).put("by", myId).put("byName", myName))
-    private fun offerRec(ep: String, r: JSONObject) = send(ep, JSONObject().put("k", "fo").put("fid", r.getString("fid")).put("kind", if (r.optBoolean("au")) "au" else "f")
+    private fun offerRec(ep: String, r: JSONObject) {
+        val pid = peers[ep]?.substringBefore('|') ?: return
+        if (HighSpeed.holds(pid, r.getString("fid"))) return
+        val skip = r.optJSONArray("skip")
+        if (skip != null && System.currentTimeMillis() < r.optLong("skipUntil") && (0 until skip.length()).any { skip.getString(it) == pid }) return
+        send(ep, JSONObject().put("k", "fo").put("fid", r.getString("fid")).put("kind", if (r.optBoolean("au")) "au" else "f")
         .put("g", r.getString("g")).put("name", r.getString("name")).put("size", File(r.getString("path")).length()).put("by", r.optString("by", myId)).put("byName", r.optString("byName", myName)))
+    }
+    /** A fast transfer to [to] didn't work out: offer the files the ordinary way. */
+    fun offerAgain(to: String, recs: List<JSONObject>) { val ep = peerEp(to) ?: return; recs.forEach { offerRec(ep, it) } }
+    fun fileDelivered(fid: String) = markFileDone(fid)
+    /** A group file that came in over a fast transfer. */
+    fun addGroupReceived(fid: String, name: String, f: File, g: String, by: String, byName: String, skip: JSONArray) {
+        if (haveFid(fid)) { f.delete(); return }
+        Thread {
+            val pub = publicCopy(f, name, g)
+            h.post {
+                received.add(JSONObject().put("fid", fid).put("name", name).put("path", f.absolutePath).put("from", byName).put("g", g).put("pub", pub))
+                val rec = JSONObject().put("fid", fid).put("g", g).put("name", name).put("path", f.absolutePath).put("by", by).put("byName", byName)
+                    .put("skip", skip).put("skipUntil", System.currentTimeMillis() + 15 * 60_000)
+                gfiles.add(rec); pendingOffers.remove(fid); offerToMembers(rec)
+                log("Received file \"$name\""); touch()
+            }
+        }.start()
+    }
     private fun offerToMembers(rec: JSONObject): Int {
         val mem = members(rec.getString("g")).keys; var n = 0
         peers.forEach { (ep, v) ->
@@ -641,6 +664,9 @@ object Net : LanHost, MeshHost {
                     val m = JSONObject().put("id", UUID.randomUUID().toString()).put("g", gid).put("from", myId).put("fromName", myName)
                         .put("text", "📎 ${rec.getString("name")}").put("t", System.currentTimeMillis()).put("fid", fid).put("fname", rec.getString("name")).put("size", f.length())
                     msgs[m.getString("id")] = m; bcast(w("m", m)); touch()
+                    // big files for people we only reach slowly go over Wi-Fi Direct, one person after another
+                    if (wifiUsable(app) && f.length() >= HighSpeed.FAST_MIN)
+                        members(gid).keys.filter { it != myId && near(it) && Lan.via("lan:$it") != "Wi-Fi" }.forEach { HighSpeed.queueGroup(it, rec) }
                     offerToMembers(rec); onDone("")
                 }
             } catch (_: Exception) { h.post { onDone("Couldn't read that file") } }

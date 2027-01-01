@@ -463,7 +463,7 @@ private sealed class ChatRow { class Day(val label: String) : ChatRow(); class M
         when {
             HighSpeed.busy -> if (near) plain() else toast(ctx, "Another transfer is running")
             // a direct Wi-Fi link (same network or Wi-Fi Direct) is already fast; otherwise big files go through a private Wi-Fi Direct group
-            near && (Lan.via("lan:$uid") == "Wi-Fi" || total < 15L * 1024 * 1024 || !wifiOn(ctx)) -> plain()
+            near && (Lan.via("lan:$uid") == "Wi-Fi" || total < HighSpeed.FAST_MIN) -> plain()
             else -> gate.ask(listOf(Need.WIFI), "Turn on Wi-Fi to send") { HighSpeed.send(uid, us, true); if (!HighSpeed.busy && HighSpeed.status.isNotEmpty()) toast(ctx, HighSpeed.status) }
         }
     }
